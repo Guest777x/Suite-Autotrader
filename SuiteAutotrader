@@ -1,0 +1,1982 @@
+-- Guest Auto Trader v0.3.5  (Steal a Brainrot, Trade Plaza)   NOT RUN YET
+-- RightControl: show/hide     End: panic stop (Master off)
+-- Provenance of build-dependent values:
+--   [DUMP]  seen in your 2026-11-26 dump files (TradingFlags, TradePlazaPortalController, ServerData use)
+--   [OLD]   inherited from your GuestSuite v1.2.0 which you reported working (trade document + GUI paths)
+--   [ASSUME] guessed, marked where used, gated or heuristic
+--   UNKNOWN values are nil and gate their feature visibly (see Gate below)
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+pcall(function() if ENV.GuestAutoTrader then ENV.GuestAutoTrader.Destroy() end end)
+pcall(function() if ENV.GuestSuite then ENV.GuestSuite.Destroy() end end)
+local Session = (rawget(ENV, "__GATSession") or 0) + 1
+ENV.__GATSession = Session
+if not game:IsLoaded() then game.Loaded:Wait() end
+pcall(function() if setthreadidentity then setthreadidentity(8) end end)
+
+local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
+local TS, UIS, HS = game:GetService("TweenService"), game:GetService("UserInputService"), game:GetService("HttpService")
+local LP = Players.LocalPlayer
+local CLIP = setclipboard or toclipboard
+local gethui_ = gethui or function() return game:GetService("CoreGui") end
+local destroyed, conns = false, {}
+local function alive() return not destroyed and rawget(ENV, "__GATSession") == Session end
+local function bind(sig, fn) local c = sig:Connect(fn); conns[#conns + 1] = c; return c end
+local App = {}
+
+--==PURE_BEGIN== no Roblox APIs between these markers
+local Logic = {}
+function Logic.clean(s)
+    s = tostring(s or ""):gsub("<[^>]+>", ""); s = s:gsub("%s+", " "); s = s:gsub("^ ", ""); s = s:gsub(" $", "")
+    return s
+end
+-- Game replies to a trade request that mean: do not ask this player again for a while. nil = some other failure.
+function Logic.refusal(msg)
+    local l = Logic.clean(msg):lower()
+    if l:find("only accepting trades", 1, true) then return "only accepts trades with certain brainrots" end
+    if l:find("not accepting trades", 1, true) then return "not accepting trades" end
+    return nil
+end
+function Logic.noneIfBlank(v) if v == nil or v == "None" or v == "" then return nil end return tostring(v) end
+-- nil = unset. 0, negatives, NaN, inf are never a price.
+function Logic.price(v)
+    if type(v) ~= "number" and type(v) ~= "string" then return nil end
+    v = tonumber(v)
+    if not v or v ~= v or v <= 0 or v >= 1e9 then return nil end
+    return v
+end
+-- "200m" / "1.5b" / "300,000,000" / "$200M/s" -> number
+function Logic.parseShort(s)
+    s = tostring(s or ""):lower():gsub("[,%s%$]", ""); s = s:gsub("/s$", "")
+    local n, suf = s:match("^([%d%.]+)([kmbt]?)$")
+    local v = tonumber(n)
+    if not v then return nil end
+    return v * ({ [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12 })[suf]
+end
+function Logic.fmtShort(n)
+    n = tonumber(n) or 0
+    for _, u in ipairs({ { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
+        if n >= u[1] then return ("%.4g%s"):format(n / u[1], u[2]) end
+    end
+    return tostring(math.floor(n))
+end
+function Logic.itemKey(index, mutation, gen)
+    local key = tostring(index)
+    if mutation and mutation ~= "None" and mutation ~= "" then key = key .. " [" .. tostring(mutation) .. "]" end
+    if gen and gen >= 1e9 then key = key .. (" @%.1fB"):format(gen / 1e9) end
+    return key
+end
+function Logic.parseGen(s) -- "$3.9M/s" -> 3900000, step
+    local num, suffix = tostring(s or ""):match("^%s*%$([%d%.,]+)%s*([KMBT]?)/s%s*$")
+    if not num then return nil end
+    num = num:gsub(",", "")
+    local value = tonumber(num); if not value then return nil end
+    local units = { [""] = 1, K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
+    local decimals = num:match("%.(%d+)$")
+    return value * units[suffix], units[suffix] * 10 ^ -(decimals and #decimals or 0)
+end
+-- entries: owner base items sharing the card title. Returns {key,traits,entry} only when exactly one key fits.
+function Logic.resolve(entries, genText)
+    if #entries == 0 then return nil, "not found in owner's base" end
+    local shown, step = Logic.parseGen(genText)
+    local function single(list)
+        local key, traits, seen, first = nil, {}, {}, nil
+        for _, e in ipairs(list) do
+            if key and key ~= e.key then return nil end
+            key = e.key; first = first or e
+            for _, t in ipairs(e.traits or {}) do if not seen[t] then seen[t] = true; traits[#traits + 1] = t end end
+        end
+        return key and { key = key, traits = traits, entry = first } or nil
+    end
+    local pool = entries
+    if not single(pool) then
+        if not shown then return nil, "several variants, no money/s on card" end
+        pool = {}
+        for _, e in ipairs(entries) do if math.abs(e.gen - shown) <= step then pool[#pool + 1] = e end end
+    end
+    local result = single(pool)
+    if not result then return nil, "cannot tell variants apart" end
+    if shown and (shown >= 1e9 or pool[1].gen >= 1e9) and math.abs(pool[1].gen - shown) > step then return nil, "money/s does not match card" end
+    return result
+end
+local function inSet(names, x)
+    if not x then return false end
+    local lx = tostring(x):lower()
+    for _, n in ipairs(names) do if tostring(n):lower() == lx then return true end end
+    return false
+end
+local function ruleHits(r, ctx)
+    if r.kind == "mutation" then return inSet(r.names or {}, ctx.mutation)
+    elseif r.kind == "trait" then
+        for _, t in ipairs(ctx.traits or {}) do if inSet(r.names or {}, t) then return true end end
+        return false
+    elseif r.kind == "gen" then return type(r.min) == "number" and ctx.gen >= r.min end
+    return false
+end
+-- Value in Garama. Rules: "set" replaces the base (first matching rule in list order wins, but among money/s rules only
+-- the highest threshold that matches is eligible); "mul" rules then all multiply. Global rules apply after item rules.
+-- Returns value or nil plus a reason.
+function Logic.eval(item, globalRules, ctx, rate, hatedMult, isHated)
+    if not item then return nil, "no price set" end
+    local base = Logic.price(item.value)
+    if not base then return nil, "no price set" end
+    local v, why = base * ((item.unit == "D") and rate or 1), {}
+    local bestGen, bestGenI, pick, pickI
+    for i, r in ipairs(item.rules or {}) do
+        if r.mode == "set" and ruleHits(r, ctx) then
+            if r.kind == "gen" then
+                if not bestGen or (r.min or 0) > (bestGen.min or 0) then bestGen, bestGenI = r, i end
+            elseif not pickI then pick, pickI = r, i end
+        end
+    end
+    if bestGen and (not pickI or bestGenI < pickI) then pick, pickI = bestGen, bestGenI end
+    if pick then
+        local pv = Logic.price(pick.v)
+        if pv then v = pv * ((pick.unit == "D") and rate or 1); why[#why + 1] = "set:" .. pick.kind end
+    end
+    local function mul(rules)
+        for _, r in ipairs(rules or {}) do
+            if r.mode == "mul" and ruleHits(r, ctx) then
+                local m = tonumber(r.v)
+                if m and m > 0 and m < 1000 then v = v * m; why[#why + 1] = "x" .. m end
+            end
+        end
+    end
+    mul(item.rules); mul(globalRules)
+    if isHated and isHated(ctx) then v = v * hatedMult; why[#why + 1] = "hated x" .. hatedMult end
+    if v ~= v or v <= 0 then return nil, "bad result" end
+    return v, table.concat(why, ", ")
+end
+-- Best subset with sum <= cap: highest sum, then fewest items. Values compared in hundredths.
+function Logic.planOffer(items, cap, maxItems)
+    local limit = math.floor(cap * 100 + 1e-6)
+    local best, states = { [0] = { n = 0 } }, 1
+    for index, item in ipairs(items) do
+        local v, additions = math.ceil(item.value * 100 - 1e-6), {}
+        for sum, node in pairs(best) do
+            local ns = sum + v
+            if v > 0 and ns <= limit and node.n < maxItems then
+                local cur, pending = best[ns], additions[ns]
+                if (not cur or node.n + 1 < cur.n) and (not pending or node.n + 1 < pending.n) then additions[ns] = { n = node.n + 1, index = index, prev = node } end
+            end
+        end
+        for ns, node in pairs(additions) do
+            if best[ns] then best[ns] = node elseif states < 20000 then best[ns] = node; states = states + 1 end
+        end
+    end
+    local top = 0
+    for sum in pairs(best) do if sum > top then top = sum end end
+    local chosen, node, total = {}, best[top], 0
+    while node and node.index do chosen[#chosen + 1] = items[node.index]; total = total + items[node.index].value; node = node.prev end
+    return chosen, total
+end
+-- Subset of 1..maxN items whose summed value lands in [target*(1-tolFrac), target*(1+tolFrac)].
+-- Closest total to the target wins, then fewest items. items = { {value=number, label=string} }.
+-- Returns the picked items and their total, or nil. Bounded: the 32 most valuable candidates, maxN <= 4.
+function Logic.findCombo(items, target, tolFrac, maxN)
+    if type(target) ~= "number" or target ~= target or target <= 0 then return nil end
+    tolFrac = math.max(0, math.min(0.5, tonumber(tolFrac) or 0))
+    maxN = math.max(1, math.min(4, math.floor(tonumber(maxN) or 3)))
+    local lo, hi, list = target * (1 - tolFrac) - 1e-9, target * (1 + tolFrac) + 1e-9, {}
+    for _, it in ipairs(items) do
+        if type(it.value) == "number" and it.value > 0 and it.value <= hi then list[#list + 1] = it end
+    end
+    table.sort(list, function(a, b) return a.value > b.value end)
+    for i = #list, 33, -1 do list[i] = nil end
+    local best, bestErr, pick = nil, math.huge, {}
+    local function rec(start, count, sum)
+        if count > 0 and sum >= lo then
+            local err = math.abs(sum - target)
+            if err < bestErr - 1e-9 or (err <= bestErr + 1e-9 and best and count < #best) then
+                best, bestErr = table.move(pick, 1, count, 1, {}), err
+            end
+        end
+        if count >= maxN then return end
+        for i = start, #list do
+            local ns = sum + list[i].value
+            if ns <= hi then pick[count + 1] = i; rec(i + 1, count + 1, ns) end
+        end
+    end
+    rec(1, 0, 0)
+    if not best then return nil end
+    local out, total = {}, 0
+    for _, i in ipairs(best) do out[#out + 1] = list[i]; total = total + list[i].value end
+    return out, total
+end
+--==PURE_END==
+
+--------------------------------------------------------------------- GAME DATA (read once per run)
+local function findChild(p, n) return p and p:FindFirstChild(n) or nil end
+local function tryReq(inst, fb) if not inst then return fb end local ok, r = pcall(require, inst); return ok and r or fb end
+local Datas, Shared, Pkgs = findChild(RS, "Datas"), findChild(RS, "Shared"), findChild(RS, "Packages")
+local Animals = tryReq(findChild(Datas, "Animals"), {})                 -- [OLD]
+local Mutations = tryReq(findChild(Datas, "Mutations"), {})             -- [OLD]
+local Traits = tryReq(findChild(Datas, "Traits"), {})                   -- [OLD]
+local ServerData = tryReq(findChild(Datas, "ServerData"), nil)          -- [OLD] + [DUMP] IsTradePlaza()
+local SharedAnimals = tryReq(findChild(Shared, "Animals"), nil)
+local Sync = tryReq(findChild(Pkgs, "Synchronizer"), nil)               -- [OLD]
+local ReplicatorClient = tryReq(findChild(Pkgs, "ReplicatorClient"), nil) -- [OLD]
+local TradingFlags = tryReq(findChild(findChild(Shared, "Flags"), "TradingFlags"), nil) -- [DUMP]
+local AssetCache = (function() local c = findChild(RS, "Controllers"); c = c and c:FindFirstChild("AssetStreamController"); return c and c:FindFirstChild("AssetCache") end)()
+local AnimalModels = (function() local m = findChild(RS, "Models"); return m and m:FindFirstChild("Animals") end)()
+
+local Catalog = { brainrots = {}, mutations = {}, traits = {}, rarity = {} }
+do
+    for k, d in pairs(Animals) do
+        if type(d) == "table" and not d.LuckyBlock then Catalog.brainrots[#Catalog.brainrots + 1] = k; Catalog.rarity[k] = tostring(d.Rarity or "?") end
+    end
+    for k in pairs(Mutations) do Catalog.mutations[#Catalog.mutations + 1] = k end
+    for k in pairs(Traits) do Catalog.traits[#Catalog.traits + 1] = k end
+    table.sort(Catalog.brainrots); table.sort(Catalog.mutations); table.sort(Catalog.traits)
+end
+local function genFromParts(index, mutation, traits) -- same maths as your GuestSuite [OLD]
+    local def = Animals[index]; if not def or not def.Generation then return 0 end
+    local mult, sleepy = 1, false
+    for _, t in ipairs(type(traits) == "table" and traits or {}) do
+        local td = Traits[t]
+        if td then if t ~= "Sleepy" then mult = mult + (td.MultiplierModifier or 0) else sleepy = true end end
+    end
+    local mutMult = 1
+    if mutation and mutation ~= "None" and mutation ~= "" then local m = Mutations[mutation]; if m then mutMult = 1 + (m.Modifier or 0) end end
+    local out = def.Generation * mutMult * mult
+    if sleepy then out = out * 0.5 end
+    return math.round(out)
+end
+local function ownerName(t) local o = t.Owner; if o == nil then return nil end return typeof(o) == "Instance" and o.Name or tostring(o) end
+local function isMine(t) local o = t.Owner; if typeof(o) == "Instance" then return o == LP end return tostring(o) == LP.Name or tostring(o) == LP.DisplayName end
+
+--------------------------------------------------------------------- CONFIG (auto-saved)
+local FOLDER, FILE, BAK = "GuestAutoTrader", "GuestAutoTrader/config.json", "GuestAutoTrader/config.backup.json"
+local CUR_MAIN, CUR_SEC = "Garama and Madundung", "Dragon Cannelloni"
+-- seeded once from the price book in your GuestSuite paste (Garama units); change anything in the Values tab
+local SEED = { ["Hydra Dragon Cannelloni"] = 25.5, ["Foxini Lanternini"] = 7, ["Capitano Moby"] = 2, ["Cerberus"] = 3, ["La Craft Machine"] = 3,
+    ["Los Hackers"] = 8.5, ["Hydra Bunny"] = 32.5, ["Skelly and Coffi"] = 12, ["Guest 666"] = 2.5, ["La Breakfast Combinasion"] = 7.5,
+    ["Reinito Sleighito"] = 2.5, ["Griffin"] = 78.75, ["Dragon Aquanini"] = 49, ["Skibidi Toilet"] = 300, ["John Pork"] = 370, ["Meowl"] = 442,
+    ["Los Admins"] = 5, ["Boppin Bunny"] = 2, ["Festive 67"] = 1.5, ["Burguro and Fryuro"] = 2, ["Rosey and Teddy"] = 7.5, ["Dragon Skeletoni"] = 201,
+    ["Santa's Sleigh"] = 2, ["Skeleton Dragon"] = 2, ["Cupid's Wings"] = 1, ["Flying Bee"] = 1, ["Witch's Broom"] = 1, ["Waverider"] = 1, ["Hydra Serpent"] = 9.5 }
+local function defaults()
+    local c = { v = 1, unit = "D", dragonRate = 17.5, items = {}, globalRules = {}, give = {}, prefs = {}, wants = {}, black = { brainrots = {}, mutations = {}, traits = {} },
+        settings = { autoStart = true, dryRun = true, autoInvite = true, autoAcceptInvites = true, autoOffer = true, autoReady = true, autoConfirm = true,
+            autoHop = true, hopBusy = true, hopAfter = 25, onlyPrefs = false, onlyWants = false, actDelay = 1.2, readyHold = 4, acceptDelay = 3, baitHold = 10, baitDrop = 25,
+            tolPct = 0, maxAsks = 3, inviteWait = 9, idleCancel = 10, declineUnpriced = true, inviteCooldown = 180, maxItems = 4, hatedMult = 0.85, maxChanges = 20,
+            wantTol = 5, wantMax = 3, openMsg = "i want {v} {u} value", uiSize = 100, pos = { x = 0.3, y = 0.5 } } }
+    c.items[CUR_MAIN] = { value = 1, unit = "G", rules = {} }
+    c.items[CUR_SEC] = { value = 1, unit = "D", rules = {} }
+    for k, v in pairs(SEED) do c.items[k] = { value = v, unit = "G", rules = {} } end
+    c.give[CUR_MAIN] = { mode = "keep" }; c.give[CUR_SEC] = { mode = "keep" }
+    for _, m in ipairs(Catalog.mutations) do if m:lower():find("candy", 1, true) then c.black.mutations[m] = 1 end end -- "slightly hated"
+    for _, t in ipairs(Catalog.traits) do local l = t:lower(); if l:find("taco", 1, true) or l:find("crab", 1, true) then c.black.traits[t] = 1 end end
+    return c
+end
+local Cfg = defaults()
+local saveBlocked, dirty = false, false
+local function readJson(path)
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+    local ok, res = pcall(function() if isfile(path) then return HS:JSONDecode(readfile(path)) end end)
+    return ok and type(res) == "table" and res or nil
+end
+pcall(function() if type(makefolder) == "function" and (type(isfolder) ~= "function" or not isfolder(FOLDER)) then makefolder(FOLDER) end end)
+do
+    local saved = readJson(FILE)
+    if saved then
+        for _, k in ipairs({ "items", "globalRules", "give", "prefs", "wants" }) do if type(saved[k]) == "table" then Cfg[k] = saved[k] end end
+        if type(saved.black) == "table" then for _, k in ipairs({ "brainrots", "mutations", "traits" }) do if type(saved.black[k]) == "table" then Cfg.black[k] = saved.black[k] end end end
+        if type(saved.unit) == "string" then Cfg.unit = saved.unit end
+        if Logic.price(saved.dragonRate) then Cfg.dragonRate = saved.dragonRate end
+        if type(saved.settings) == "table" then for k, v in pairs(saved.settings) do if Cfg.settings[k] ~= nil and type(v) == type(Cfg.settings[k]) then Cfg.settings[k] = v end end end
+        if type(writefile) == "function" then pcall(function() writefile(BAK, readfile(FILE)) end) end
+    elseif type(isfile) == "function" and isfile(FILE) then saveBlocked = true end -- unreadable: never overwrite
+end
+local S = Cfg.settings
+do -- keep only well-formed value targets from the saved file
+    local okList = {}
+    for _, w in ipairs(Cfg.wants) do
+        if type(w) == "table" and Logic.price(w.value) then okList[#okList + 1] = { value = tonumber(w.value), unit = (w.unit == "D") and "D" or "G", on = w.on ~= false } end
+    end
+    Cfg.wants = okList
+end
+local lowerItems
+local function itemFor(index)
+    if not index then return nil end
+    local it = Cfg.items[index]; if it then return it end
+    if not lowerItems then lowerItems = {}; for k, v in pairs(Cfg.items) do lowerItems[k:lower()] = v end end
+    return lowerItems[tostring(index):lower()]
+end
+local function markDirty() dirty = true end
+local function saveNow()
+    if saveBlocked or type(writefile) ~= "function" then return end
+    dirty = false
+    pcall(function() writefile(FILE, HS:JSONEncode({ items = Cfg.items, globalRules = Cfg.globalRules, give = Cfg.give, prefs = Cfg.prefs, wants = Cfg.wants, black = Cfg.black,
+        unit = Cfg.unit, dragonRate = Cfg.dragonRate, settings = Cfg.settings })) end)
+end
+local function lvl(map, name)
+    if not name then return 0 end
+    local ln = tostring(name):lower()
+    for k, v in pairs(map) do if k:lower() == ln then return v end end
+    return 0
+end
+local function isHated(ctx)
+    local b = Cfg.black
+    if lvl(b.brainrots, ctx.index) == 1 or lvl(b.mutations, ctx.mutation) == 1 then return true end
+    for _, t in ipairs(ctx.traits or {}) do if lvl(b.traits, t) == 1 then return true end end
+    return false
+end
+local function badReason(ctx)
+    local b = Cfg.black
+    if lvl(b.brainrots, ctx.index) == 2 then return tostring(ctx.index) end
+    if lvl(b.mutations, ctx.mutation) == 2 then return tostring(ctx.mutation) end
+    for _, t in ipairs(ctx.traits or {}) do if lvl(b.traits, t) == 2 then return tostring(t) end end
+    return nil
+end
+local function isPref(index)
+    local li = tostring(index):lower()
+    for _, p in ipairs(Cfg.prefs) do if p:lower() == li then return true end end
+    return false
+end
+local function valueOfCtx(ctx, mine)
+    if mine then
+        local g = Cfg.give[ctx.index]
+        local mv = g and Logic.price(g.v)
+        if mv then return mv * ((g.unit == "D") and Cfg.dragonRate or 1), "my price" end
+    end
+    return Logic.eval(itemFor(ctx.index), Cfg.globalRules, ctx, Cfg.dragonRate, S.hatedMult, isHated)
+end
+local function disp(v)
+    if not v then return "—" end
+    if Cfg.unit == "D" then return ("%.2f Drag"):format(v / Cfg.dragonRate) end
+    return ("%.2f Gram"):format(v)
+end
+
+--------------------------------------------------------------------- UI KIT
+local T = { BG = Color3.fromRGB(9, 10, 18), SURF = Color3.fromRGB(20, 22, 36), SURF2 = Color3.fromRGB(32, 35, 56), TEXT = Color3.fromRGB(236, 238, 250),
+    DIM = Color3.fromRGB(150, 157, 186), ACC = Color3.fromRGB(126, 92, 235), PINK = Color3.fromRGB(255, 120, 196), CYAN = Color3.fromRGB(80, 214, 255),
+    OK = Color3.fromRGB(90, 230, 160), WARN = Color3.fromRGB(245, 180, 70), BAD = Color3.fromRGB(200, 60, 84), STROKE = Color3.fromRGB(86, 92, 132) }
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, p) end
+local function stroke(p, c, t, tr) return new("UIStroke", { Color = c or T.STROKE, Thickness = t or 1, Transparency = tr or 0.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p) end
+local function tween(o, d, pr) local t = TS:Create(o, TweenInfo.new(d or 0.15, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), pr); t:Play(); return t end
+local function pad(p, l, t, r, b) return new("UIPadding", { PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t or l), PaddingRight = UDim.new(0, r or l), PaddingBottom = UDim.new(0, b or t or l) }, p) end
+local function vlist(p, gap) return new("UIListLayout", { Padding = UDim.new(0, gap or 6), SortOrder = Enum.SortOrder.LayoutOrder }, p) end
+local function hlist(p, gap) return new("UIListLayout", { Padding = UDim.new(0, gap or 6), SortOrder = Enum.SortOrder.LayoutOrder, FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center }, p) end
+local function lbl(parent, str, props)
+    local o = { BackgroundTransparency = 1, Text = str, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = T.TEXT, TextXAlignment = Enum.TextXAlignment.Left }
+    for k, v in pairs(props or {}) do o[k] = v end
+    return new("TextLabel", o, parent)
+end
+local function btn(parent, str, color, props)
+    local o = { AutoButtonColor = false, BackgroundColor3 = color or T.ACC, BorderSizePixel = 0, Text = str, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = T.TEXT }
+    for k, v in pairs(props or {}) do o[k] = v end
+    local b = new("TextButton", o, parent); corner(b, 8); stroke(b, T.ACC, 1, 0.65)
+    b.MouseEnter:Connect(function() tween(b, 0.1, { BackgroundTransparency = 0.2 }) end)
+    b.MouseLeave:Connect(function() tween(b, 0.1, { BackgroundTransparency = 0 }) end)
+    return b
+end
+local function box(parent, placeholder, props)
+    local o = { BackgroundColor3 = T.SURF, BorderSizePixel = 0, Text = "", PlaceholderText = placeholder, PlaceholderColor3 = T.DIM, TextColor3 = T.TEXT,
+        Font = Enum.Font.GothamMedium, TextSize = 12, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }
+    for k, v in pairs(props or {}) do o[k] = v end
+    local b = new("TextBox", o, parent); corner(b, 8); pad(b, 8, 3); stroke(b, T.STROKE, 1, 0.5)
+    return b
+end
+local function panel(parent, props)
+    local o = { BackgroundColor3 = T.SURF, BackgroundTransparency = 0.12, BorderSizePixel = 0 }
+    for k, v in pairs(props or {}) do o[k] = v end
+    local f = new("Frame", o, parent); corner(f, 11); stroke(f, T.STROKE, 1, 0.6)
+    return f
+end
+local function scrollf(parent, props, gap)
+    local o = { BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = T.ACC, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }
+    for k, v in pairs(props or {}) do o[k] = v end
+    local s = new("ScrollingFrame", o, parent); vlist(s, gap or 5); pad(s, 2, 2, 8, 2)
+    return s
+end
+local function clearRows(s) for _, ch in ipairs(s:GetChildren()) do if ch:IsA("GuiObject") then ch:Destroy() end end end
+local function emptyRow(s, msg) lbl(s, msg, { Size = UDim2.new(1, 0, 0, 44), TextColor3 = T.DIM, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center }) end
+local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+
+--------------------------------------------------------------------- WINDOW
+local GuiRoot = gethui_()
+for _, n in ipairs({ "GuestAutoTrader" }) do local o = GuiRoot:FindFirstChild(n); if o then o:Destroy() end end
+local sg = new("ScreenGui", { Name = "GuestAutoTrader", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999998, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, GuiRoot)
+local W, H = 540, 640
+local root = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(S.pos.x, S.pos.y), Size = UDim2.fromOffset(W, H), BackgroundTransparency = 1 }, sg)
+local rootScale = new("UIScale", { Scale = 1 }, root)
+local window = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = T.BG, BackgroundTransparency = 0.06, BorderSizePixel = 0, Active = true, ClipsDescendants = true }, root)
+corner(window, 16)
+do
+    new("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(16, 14, 34), Color3.fromRGB(8, 10, 20)), Rotation = 60 }, window)
+    local s = stroke(window, Color3.new(1, 1, 1), 1.5, 0.25)
+    new("UIGradient", { Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, T.CYAN), ColorSequenceKeypoint.new(0.5, T.ACC), ColorSequenceKeypoint.new(1, T.PINK) }) }, s)
+end
+local header = new("Frame", { Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, Active = true }, window)
+do
+    local t = lbl(header, "GUEST AUTO TRADER", { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -140, 0, 20), Font = Enum.Font.GothamBlack, TextSize = 15, TextColor3 = Color3.new(1, 1, 1) })
+    new("UIGradient", { Color = ColorSequence.new(T.CYAN, T.PINK) }, t)
+    lbl(header, "auto find - offer - complete", { Position = UDim2.fromOffset(16, 31), Size = UDim2.new(1, -140, 0, 14), TextColor3 = T.DIM, TextSize = 10 })
+end
+local pill = btn(header, "OFF", T.SURF2, { Size = UDim2.fromOffset(92, 26), Position = UDim2.new(1, -168, 0, 14), TextSize = 10 })
+local minBtn = btn(header, "–", T.SURF2, { Size = UDim2.fromOffset(28, 26), Position = UDim2.new(1, -68, 0, 14), TextSize = 14 })
+local closeBtn = btn(header, "×", T.SURF2, { Size = UDim2.fromOffset(28, 26), Position = UDim2.new(1, -36, 0, 14), TextSize = 16 })
+local navBar = new("Frame", { Position = UDim2.fromOffset(12, 56), Size = UDim2.new(1, -24, 0, 30), BackgroundTransparency = 1 }, window)
+hlist(navBar, 4)
+local content = new("Frame", { Position = UDim2.fromOffset(12, 94), Size = UDim2.new(1, -24, 1, -106), BackgroundTransparency = 1 }, window)
+local pages, navB = {}, {}
+local function switchTab(name)
+    for k, p in pairs(pages) do p.Visible = (k == name) end
+    for k, b in pairs(navB) do b.BackgroundColor3 = (k == name) and T.ACC or T.SURF2; b.TextColor3 = (k == name) and T.TEXT or T.DIM end
+    App.activeTab = name
+    if App.onTab then App.onTab(name) end
+end
+local function addPage(name, label)
+    local b = btn(navBar, label, T.SURF2, { Size = UDim2.new(1 / 6, -4, 1, 0), TextColor3 = T.DIM, TextSize = 10, LayoutOrder = #navBar:GetChildren() })
+    b.MouseButton1Click:Connect(function() switchTab(name) end)
+    navB[name] = b
+    local f = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content)
+    pages[name] = f
+    return f
+end
+local pHome, pValues, pGive, pBlack, pPrefs, pSet = addPage("home", "HOME"), addPage("values", "VALUES"), addPage("give", "GIVE"), addPage("black", "BLACKLIST"), addPage("prefs", "PREFS"), addPage("settings", "SETTINGS")
+local bubble = new("TextButton", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 48, 0.5, 0), Size = UDim2.fromOffset(52, 52), BackgroundColor3 = T.ACC, Text = "GAT", Font = Enum.Font.GothamBlack, TextSize = 14, TextColor3 = T.TEXT, Visible = false }, sg)
+corner(bubble, 26)
+local function fitScale()
+    local cam = workspace.CurrentCamera; if not cam then return 1 end
+    local v = cam.ViewportSize
+    return math.clamp(math.min((v.X - 20) / W, (v.Y - 20) / H, S.uiSize / 100), 0.4, 1.2)
+end
+local function setMinimized(on) root.Visible = not on; bubble.Visible = on; if not on then rootScale.Scale = fitScale() end end
+bubble.MouseButton1Click:Connect(function() setMinimized(false) end)
+minBtn.MouseButton1Click:Connect(function() setMinimized(true) end)
+closeBtn.MouseButton1Click:Connect(function() App.destroy() end)
+do -- drag by header
+    local drag
+    bind(header.InputBegan, function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then drag = { input = i, start = i.Position, origin = root.Position } end end)
+    bind(UIS.InputChanged, function(i)
+        if drag and (i == drag.input or i.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = i.Position - drag.start
+            root.Position = UDim2.new(drag.origin.X.Scale, drag.origin.X.Offset + d.X, drag.origin.Y.Scale, drag.origin.Y.Offset + d.Y)
+        end
+    end)
+    bind(UIS.InputEnded, function(i)
+        if drag and (i == drag.input or i.UserInputType == Enum.UserInputType.MouseButton1) then
+            drag = nil
+            local v, c = sg.AbsoluteSize, root.AbsolutePosition + root.AbsoluteSize / 2
+            if v.X > 1 then S.pos = { x = math.clamp(c.X / v.X, 0.1, 0.9), y = math.clamp(c.Y / v.Y, 0.1, 0.9) }; markDirty() end
+        end
+    end)
+end
+if workspace.CurrentCamera then bind(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), function() rootScale.Scale = fitScale() end) end
+rootScale.Scale = fitScale()
+
+local function toggleRow(parent, label, get, set, order)
+    local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = order or 0, AutoButtonColor = false, BackgroundColor3 = T.SURF, BackgroundTransparency = 0.12, Text = "" }, parent)
+    corner(b, 9); stroke(b, T.STROKE, 1, 0.65)
+    lbl(b, label, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -70, 1, 0), Font = Enum.Font.GothamBold, TextSize = 11 })
+    local p = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(38, 20), BorderSizePixel = 0 }, b); corner(p, 10)
+    local k = new("Frame", { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, p); corner(k, 7)
+    local first = true
+    local function render()
+        local on = get()
+        local pos, col = on and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7), on and T.ACC or T.SURF2
+        if first then first = false; p.BackgroundColor3 = col; k.Position = pos
+        else tween(p, 0.12, { BackgroundColor3 = col }); tween(k, 0.12, { Position = pos }) end
+    end
+    b.MouseButton1Click:Connect(function() set(not get()); render() end)
+    render()
+    return render
+end
+local function setToggle(parent, label, key, order, onChange)
+    return toggleRow(parent, label, function() return S[key] end, function(v) S[key] = v; markDirty(); if onChange then onChange(v) end end, order)
+end
+local function stepper(parent, label, get, set, step, lo, hi, fmtStr, order)
+    local f = panel(parent, { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = order })
+    lbl(f, label, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -150, 1, 0), Font = Enum.Font.GothamBold, TextSize = 11 })
+    local val = lbl(f, fmtStr:format(get()), { Position = UDim2.new(1, -112, 0, 0), Size = UDim2.fromOffset(64, 32), TextXAlignment = Enum.TextXAlignment.Center })
+    for i, d in ipairs({ -1, 1 }) do
+        local b = btn(f, d < 0 and "−" or "+", T.SURF2, { Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, i == 1 and -142 or -42, 0, 5), TextSize = 14 })
+        b.MouseButton1Click:Connect(function()
+            local v = math.clamp(math.floor((get() + d * step) / step * 1000 + 0.5) / 1000 * step, lo, hi)
+            set(v); val.Text = fmtStr:format(get()); markDirty()
+        end)
+    end
+end
+
+--------------------------------------------------------------------- BOT STATE + LOG
+local Bot = { master = false, epoch = 0, plan = {}, sentAt = {}, invited = {}, invitedId = {}, refused = {}, acceptedAt = -1e9, pending = nil, matches = {}, matchText = "No value targets set",
+    inv = { entries = {}, byIndex = {}, total = 0, garama = 0, dragons = 0 },
+    stats = { sent = 0, deals = 0, hops = 0, owners = 0, offerable = 0 }, state = "OFF", stateSub = "Master is off" }
+local logScroll, logLines, logOrder, logHistory = nil, {}, 0, {}
+local function log(msg, level)
+    if destroyed then return end
+    local line = os.date("%H:%M:%S") .. "  " .. tostring(msg)
+    logHistory[#logHistory + 1] = line
+    if #logHistory > 400 then table.remove(logHistory, 1) end
+    if not logScroll then return end
+    logOrder = logOrder + 1
+    local colors = { error = T.BAD, success = T.OK, warn = T.WARN }
+    logLines[#logLines + 1] = lbl(logScroll, line, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = logOrder,
+        Font = Enum.Font.Code, TextSize = 11, TextColor3 = colors[level] or T.TEXT, TextWrapped = true })
+    while #logLines > 120 do table.remove(logLines, 1):Destroy() end
+    task.defer(function() if logScroll and logScroll.Parent then logScroll.CanvasPosition = Vector2.new(0, 1e6) end end)
+end
+
+--------------------------------------------------------------------- ITEM EDITOR (opens when you click a brainrot in Values)
+local Overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, Visible = false, Active = true, ZIndex = 20 }, window)
+local Picker = { frame = nil }
+function App.pick(title, options, selected, onChange)
+    if Picker.frame then Picker.frame:Destroy() end
+    local f = panel(Overlay, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.8, 0, 0.8, 0), ZIndex = 40, BackgroundTransparency = 0.02 })
+    Picker.frame = f
+    lbl(f, title, { Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -90, 0, 20), Font = Enum.Font.GothamBlack, TextSize = 13, ZIndex = 41 })
+    local done = btn(f, "DONE", T.ACC, { Size = UDim2.fromOffset(64, 24), Position = UDim2.new(1, -76, 0, 8), ZIndex = 41 })
+    local search = box(f, "search...", { Position = UDim2.fromOffset(12, 40), Size = UDim2.new(1, -24, 0, 28), ZIndex = 41 })
+    local rows = scrollf(f, { Position = UDim2.fromOffset(10, 76), Size = UDim2.new(1, -20, 1, -86), ZIndex = 41 }, 3)
+    local sel = {}
+    for _, n in ipairs(selected) do sel[tostring(n):lower()] = n end
+    local function render()
+        clearRows(rows)
+        local q = trim(search.Text):lower()
+        for i, name in ipairs(options) do
+            if q == "" or name:lower():find(q, 1, true) then
+                local on = sel[name:lower()] ~= nil
+                local b = btn(rows, (on and "[x] " or "[  ] ") .. name, on and T.ACC or T.SURF2, { Size = UDim2.new(1, 0, 0, 26), LayoutOrder = i, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 42 })
+                pad(b, 10, 0)
+                b.MouseButton1Click:Connect(function()
+                    if sel[name:lower()] then sel[name:lower()] = nil else sel[name:lower()] = name end
+                    local out = {}
+                    for _, o in ipairs(options) do if sel[o:lower()] then out[#out + 1] = o end end
+                    onChange(out); render()
+                end)
+            end
+        end
+    end
+    search:GetPropertyChangedSignal("Text"):Connect(render)
+    done.MouseButton1Click:Connect(function() f:Destroy(); Picker.frame = nil end)
+    render()
+end
+
+local Editor = {}
+do
+    local f = panel(Overlay, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.94, 0, 0.92, 0), ZIndex = 21, BackgroundTransparency = 0.02, Visible = false })
+    Editor.frame = f
+    Editor.title = lbl(f, "", { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -70, 0, 22), Font = Enum.Font.GothamBlack, TextSize = 16, ZIndex = 22 })
+    Editor.sub = lbl(f, "", { Position = UDim2.fromOffset(14, 30), Size = UDim2.new(1, -70, 0, 14), TextColor3 = T.DIM, TextSize = 10, ZIndex = 22 })
+    local close = btn(f, "×", T.SURF2, { Size = UDim2.fromOffset(28, 26), Position = UDim2.new(1, -40, 0, 10), TextSize = 16, ZIndex = 22 })
+    close.MouseButton1Click:Connect(function() f.Visible = false; Overlay.Visible = false; if App.renderValues then App.renderValues() end end)
+    local vpHolder = new("Frame", { Position = UDim2.fromOffset(14, 52), Size = UDim2.fromOffset(120, 120), BackgroundColor3 = T.BG, BorderSizePixel = 0, ZIndex = 22, ClipsDescendants = true }, f)
+    corner(vpHolder, 10); stroke(vpHolder, T.STROKE, 1, 0.5)
+    Editor.vpHolder = vpHolder
+    Editor.vpNote = lbl(vpHolder, "no image", { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = T.DIM, TextSize = 10, ZIndex = 22 })
+    lbl(f, "Value:", { Position = UDim2.fromOffset(148, 56), Size = UDim2.fromOffset(48, 28), Font = Enum.Font.GothamBold, TextSize = 13, ZIndex = 22 })
+    Editor.valBox = box(f, "unset", { Position = UDim2.fromOffset(198, 56), Size = UDim2.fromOffset(90, 28), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 22 })
+    Editor.unitBtn = btn(f, "Dragons", T.ACC, { Position = UDim2.fromOffset(296, 56), Size = UDim2.fromOffset(86, 28), ZIndex = 22 })
+    Editor.conv = lbl(f, "", { Position = UDim2.fromOffset(148, 90), Size = UDim2.new(1, -162, 0, 16), TextColor3 = T.CYAN, TextSize = 11, ZIndex = 22 })
+    Editor.hint = lbl(f, "Rules: SET replaces the value, x multiplies it (use x0.5 for half, x2 for double).", { Position = UDim2.fromOffset(148, 108), Size = UDim2.new(1, -162, 0, 28), TextColor3 = T.DIM, TextSize = 10, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 22 })
+    lbl(f, "CONDITIONS", { Position = UDim2.fromOffset(14, 180), Size = UDim2.fromOffset(120, 16), TextColor3 = T.DIM, TextSize = 10, Font = Enum.Font.GothamBold, ZIndex = 22 })
+    local addTrait = btn(f, "+ TRAIT", T.SURF2, { Position = UDim2.new(1, -250, 0, 176), Size = UDim2.fromOffset(78, 24), ZIndex = 22 })
+    local addMut = btn(f, "+ MUTATION", T.SURF2, { Position = UDim2.new(1, -168, 0, 176), Size = UDim2.fromOffset(86, 24), ZIndex = 22 })
+    local addGen = btn(f, "+ MONEY/S", T.SURF2, { Position = UDim2.new(1, -78, 0, 176), Size = UDim2.fromOffset(66, 24), ZIndex = 22, TextSize = 9 })
+    Editor.rows = scrollf(f, { Position = UDim2.fromOffset(10, 206), Size = UDim2.new(1, -20, 1, -216), ZIndex = 22 }, 5)
+
+    local function item() return Cfg.items[Editor.index] end
+    local function refreshTop()
+        local it = item()
+        Editor.unitBtn.Text = (it.unit == "D") and "Dragons" or "Grams"
+        local v = Logic.price(it.value)
+        Editor.conv.Text = v and ((it.unit == "D") and ("= %.2f Grams (1 Dragon = %.2f Grams)"):format(v * Cfg.dragonRate, Cfg.dragonRate) or ("= %.3f Dragons"):format(v / Cfg.dragonRate)) or "no base value yet"
+    end
+    local function renderRules()
+        clearRows(Editor.rows)
+        local it = item()
+        if #it.rules == 0 then emptyRow(Editor.rows, "No conditions: this brainrot always uses the base value.") end
+        for i, r in ipairs(it.rules) do
+            local row = new("Frame", { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = i, BackgroundColor3 = T.SURF2, BorderSizePixel = 0, ZIndex = 22 }, Editor.rows)
+            corner(row, 8); hlist(row, 4); pad(row, 6, 3)
+            lbl(row, "IF " .. r.kind:upper(), { Size = UDim2.fromOffset(62, 24), Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = T.CYAN, LayoutOrder = 1, ZIndex = 23 })
+            if r.kind == "gen" then
+                local mb = box(row, "200m", { Size = UDim2.fromOffset(88, 24), Text = r.min and (Logic.fmtShort(r.min) .. "+") or "", LayoutOrder = 2, ZIndex = 23 })
+                mb.FocusLost:Connect(function() local v = Logic.parseShort(mb.Text:gsub("%+", "")); if v then r.min = v; markDirty() end; mb.Text = r.min and (Logic.fmtShort(r.min) .. "+") or "" end)
+            else
+                local pb = btn(row, "", T.BG, { Size = UDim2.fromOffset(120, 24), LayoutOrder = 2, ZIndex = 23, TextTruncate = Enum.TextTruncate.AtEnd })
+                local function sum() pb.Text = (r.names and #r.names > 0) and (table.concat(r.names, ", ")) or "pick..." end
+                sum()
+                pb.MouseButton1Click:Connect(function()
+                    App.pick(r.kind == "trait" and "Traits (same value for all picked)" or "Mutations (same value for all picked)", r.kind == "trait" and Catalog.traits or Catalog.mutations, r.names or {},
+                        function(out) r.names = out; markDirty(); sum() end)
+                end)
+            end
+            local mode = btn(row, r.mode == "set" and "SET" or "x", T.ACC, { Size = UDim2.fromOffset(40, 24), LayoutOrder = 3, ZIndex = 23 })
+            local vb = box(row, r.mode == "set" and "value" or "0.5", { Size = UDim2.fromOffset(56, 24), Text = r.v and tostring(r.v) or "", TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 4, ZIndex = 23 })
+            local ub = btn(row, r.unit == "D" and "Drag" or "Gram", T.SURF, { Size = UDim2.fromOffset(42, 24), LayoutOrder = 5, ZIndex = 23, Visible = r.mode == "set" })
+            local del = btn(row, "×", T.BAD, { Size = UDim2.fromOffset(24, 24), LayoutOrder = 6, ZIndex = 23 })
+            mode.MouseButton1Click:Connect(function() r.mode = (r.mode == "set") and "mul" or "set"; r.v = nil; r.unit = r.unit or it.unit; markDirty(); renderRules() end)
+            vb.FocusLost:Connect(function() local v = tonumber(vb.Text); if v and v > 0 and v < 1e9 then r.v = v; markDirty() else vb.Text = r.v and tostring(r.v) or "" end end)
+            ub.MouseButton1Click:Connect(function() r.unit = (r.unit == "D") and "G" or "D"; ub.Text = r.unit == "D" and "Drag" or "Gram"; markDirty() end)
+            del.MouseButton1Click:Connect(function() table.remove(it.rules, i); markDirty(); renderRules() end)
+        end
+    end
+    local function addRule(kind) local it = item(); it.rules[#it.rules + 1] = { kind = kind, mode = "set", names = {}, unit = it.unit }; markDirty(); renderRules() end
+    addTrait.MouseButton1Click:Connect(function() addRule("trait") end)
+    addMut.MouseButton1Click:Connect(function() addRule("mutation") end)
+    addGen.MouseButton1Click:Connect(function() addRule("gen") end)
+    Editor.valBox.FocusLost:Connect(function()
+        local it = item(); local v = Logic.price(Editor.valBox.Text)
+        if v then it.value = v; markDirty() elseif trim(Editor.valBox.Text) == "" then it.value = nil; markDirty() end
+        Editor.valBox.Text = it.value and tostring(it.value) or ""; refreshTop()
+    end)
+    Editor.unitBtn.MouseButton1Click:Connect(function() local it = item(); it.unit = (it.unit == "D") and "G" or "D"; markDirty(); refreshTop() end)
+
+    local function setViewport(index)
+        for _, c in ipairs(Editor.vpHolder:GetChildren()) do if c:IsA("ViewportFrame") then c:Destroy() end end
+        Editor.vpNote.Visible = true
+        pcall(function()
+            local m = AssetCache and AssetCache:FindFirstChild(index)
+            if not m and AnimalModels then m = AnimalModels:FindFirstChild(index) end
+            if not (m and m:IsA("Model")) then return end
+            local clone = m:Clone()
+            for _, d in ipairs(clone:GetDescendants()) do
+                if d:IsA("Script") or d:IsA("LocalScript") then d:Destroy() elseif d:IsA("BasePart") then d.Anchored = true end
+            end
+            local vp = new("ViewportFrame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 23 }, Editor.vpHolder)
+            local wm = new("WorldModel", {}, vp); clone.Parent = wm
+            local cf, size = clone:GetBoundingBox()
+            local cam = new("Camera", { FieldOfView = 50 }, vp); vp.CurrentCamera = cam
+            local dist = math.max(size.X, size.Y, size.Z) * 1.9
+            cam.CFrame = CFrame.lookAt(cf.Position + Vector3.new(dist * 0.5, size.Y * 0.2, dist), cf.Position)
+            Editor.vpNote.Visible = false
+        end)
+    end
+    function Editor.open(index)
+        Cfg.items[index] = Cfg.items[index] or { unit = Cfg.unit, rules = {} }
+        local it = Cfg.items[index]; it.rules = it.rules or {}; it.unit = it.unit or "D"
+        if lowerItems then lowerItems[index:lower()] = it end
+        Editor.index = index
+        local def = Animals[index]
+        Editor.title.Text = (type(def) == "table" and def.DisplayName and tostring(def.DisplayName) or index)
+        Editor.sub.Text = (Catalog.rarity[index] or "?") .. (type(def) == "table" and def.Generation and ("  -  base $" .. Logic.fmtShort(def.Generation) .. "/s") or "")
+        Editor.valBox.Text = it.value and tostring(it.value) or ""
+        refreshTop(); renderRules(); setViewport(index)
+        Overlay.Visible = true; f.Visible = true
+    end
+end
+
+--------------------------------------------------------------------- HOME PAGE
+do
+    local card = panel(pHome, { Size = UDim2.new(1, 0, 0, 74) })
+    App.stateTitle = lbl(card, "OFF", { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -28, 0, 20), Font = Enum.Font.GothamBlack, TextSize = 15, TextColor3 = T.WARN })
+    App.stateSub = lbl(card, "Master is off", { Position = UDim2.fromOffset(14, 30), Size = UDim2.new(1, -28, 0, 38), TextColor3 = T.DIM, TextSize = 11, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top })
+    local master = btn(pHome, "START", T.ACC, { Position = UDim2.fromOffset(0, 80), Size = UDim2.new(1, 0, 0, 36), TextSize = 13 })
+    App.masterBtn = master
+    local tiles = new("Frame", { Position = UDim2.fromOffset(0, 124), Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1 }, pHome)
+    hlist(tiles, 6)
+    App.tiles = {}
+    for i, n in ipairs({ "OFFERABLE", "OWNERS", "INVITES", "DEALS", "HOPS" }) do
+        local t = panel(tiles, { Size = UDim2.new(0.2, -5, 1, 0), LayoutOrder = i })
+        App.tiles[n] = lbl(t, "0", { Position = UDim2.fromOffset(0, 4), Size = UDim2.new(1, 0, 0, 22), Font = Enum.Font.GothamBlack, TextSize = 16, TextXAlignment = Enum.TextXAlignment.Center })
+        lbl(t, n, { Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, 0, 0, 12), TextSize = 8, TextColor3 = T.DIM, TextXAlignment = Enum.TextXAlignment.Center })
+    end
+    local cur = panel(pHome, { Position = UDim2.fromOffset(0, 176), Size = UDim2.new(1, 0, 0, 50) })
+    App.curText = lbl(cur, "", { Position = UDim2.fromOffset(12, 4), Size = UDim2.new(1, -100, 1, -8), TextSize = 11, TextWrapped = true, Font = Enum.Font.GothamBold })
+    local unitB = btn(cur, "Dragons", T.SURF2, { Position = UDim2.new(1, -86, 0, 12), Size = UDim2.fromOffset(76, 26) })
+    App.unitBtn = unitB
+    local meter = panel(pHome, { Position = UDim2.fromOffset(0, 232), Size = UDim2.new(1, 0, 0, 64) })
+    lbl(meter, "THEIR OFFER", { Position = UDim2.fromOffset(12, 6), Size = UDim2.new(0.5, -12, 0, 12), TextSize = 9, TextColor3 = T.DIM, Font = Enum.Font.GothamBold })
+    lbl(meter, "MY OFFER", { Position = UDim2.new(0.5, 6, 0, 6), Size = UDim2.new(0.5, -12, 0, 12), TextSize = 9, TextColor3 = T.DIM, Font = Enum.Font.GothamBold })
+    App.theirNum = lbl(meter, "—", { Position = UDim2.fromOffset(12, 18), Size = UDim2.new(0.5, -12, 0, 22), Font = Enum.Font.GothamBlack, TextSize = 17, TextColor3 = T.CYAN })
+    App.myNum = lbl(meter, "—", { Position = UDim2.new(0.5, 6, 0, 18), Size = UDim2.new(0.5, -12, 0, 22), Font = Enum.Font.GothamBlack, TextSize = 17, TextColor3 = T.PINK })
+    App.verdict = lbl(meter, "No trade open", { Position = UDim2.fromOffset(12, 44), Size = UDim2.new(1, -24, 0, 14), TextSize = 10, TextColor3 = T.DIM, Font = Enum.Font.GothamBold, TextTruncate = Enum.TextTruncate.AtEnd })
+    local want = panel(pHome, { Position = UDim2.fromOffset(0, 302), Size = UDim2.new(1, 0, 0, 34) })
+    lbl(want, "TARGET", { Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(52, 34), TextSize = 9, TextColor3 = T.DIM, Font = Enum.Font.GothamBold })
+    App.matchText = lbl(want, "No value targets set", { Position = UDim2.fromOffset(66, 0), Size = UDim2.new(1, -78, 1, 0), TextSize = 10, TextColor3 = T.CYAN, TextWrapped = true, Font = Enum.Font.GothamBold, TextTruncate = Enum.TextTruncate.AtEnd })
+    local presetRow = new("Frame", { Position = UDim2.fromOffset(0, 342), Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 }, pHome)
+    hlist(presetRow, 4)
+    App.manualPresets = {}
+    for i, p in ipairs({ { "add", "ADD MORE" }, { "nothanks", "NO THANKS" }, { "fair", "FAIR" }, { "last", "LAST OFFER" }, { "deal", "DEAL? (manual)" } }) do
+        local b = btn(presetRow, p[2], p[1] == "deal" and T.BAD or T.SURF2, { Size = UDim2.new(0.2, -4, 1, 0), TextSize = 9, LayoutOrder = i })
+        local armed = 0
+        b.MouseButton1Click:Connect(function()
+            if p[1] == "deal" and os.clock() - armed > 4 then armed = os.clock(); b.Text = "CLICK AGAIN"; task.delay(4, function() if b.Parent then b.Text = p[2] end end); return end
+            armed = 0
+            local ok, how = App.sendPreset(p[1], true)
+            log(ok and ("Manual preset " .. p[1] .. " via " .. how) or ("Manual preset " .. p[1] .. ": " .. tostring(how)), ok and nil or "warn")
+        end)
+    end
+    local lp = panel(pHome, { Position = UDim2.fromOffset(0, 374), Size = UDim2.new(1, 0, 1, -374) })
+    lbl(lp, "ACTIVITY", { Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -150, 0, 12), TextSize = 9, TextColor3 = T.DIM, Font = Enum.Font.GothamBold })
+    local clearB = btn(lp, "CLEAR", T.SURF2, { Position = UDim2.new(1, -132, 0, 3), Size = UDim2.fromOffset(56, 18), TextSize = 9 })
+    local copyB = btn(lp, "COPY", T.SURF2, { Position = UDim2.new(1, -70, 0, 3), Size = UDim2.fromOffset(58, 18), TextSize = 9 })
+    logScroll = scrollf(lp, { Position = UDim2.fromOffset(8, 24), Size = UDim2.new(1, -12, 1, -30) }, 3)
+    clearB.MouseButton1Click:Connect(function() for _, l in ipairs(logLines) do l:Destroy() end; logLines = {} end)
+    copyB.MouseButton1Click:Connect(function()
+        local ok = CLIP ~= nil and pcall(CLIP, table.concat(logHistory, "\n"))
+        copyB.Text = ok and "COPIED" or "NO CLIP"; task.delay(1.2, function() if copyB.Parent then copyB.Text = "COPY" end end)
+    end)
+    unitB.MouseButton1Click:Connect(function() Cfg.unit = (Cfg.unit == "D") and "G" or "D"; markDirty(); App.renderHome() end)
+end
+function App.renderHome()
+    App.unitBtn.Text = Cfg.unit == "D" and "Dragons" or "Grams"
+    local inv = Bot.inv
+    App.curText.Text = ("Garama x%d    Dragons x%d\nBase worth %s"):format(inv.garama, inv.dragons, disp(inv.total))
+    for k, v in pairs({ OFFERABLE = Bot.stats.offerable, OWNERS = Bot.stats.owners, INVITES = Bot.stats.sent, DEALS = Bot.stats.deals, HOPS = Bot.stats.hops }) do App.tiles[k].Text = tostring(v) end
+end
+function App.setMeter(their, mine, verdict, color)
+    App.theirNum.Text = their and disp(their) or "—"; App.myNum.Text = mine and disp(mine) or "—"
+    if verdict then App.verdict.Text = verdict; App.verdict.TextColor3 = color or T.DIM end
+end
+
+--------------------------------------------------------------------- VALUES PAGE
+do
+    local search = box(pValues, "search brainrots (300+)...", { Size = UDim2.new(1, -150, 0, 30) })
+    local rateL = lbl(pValues, "1 Dragon =", { Position = UDim2.new(1, -144, 0, 0), Size = UDim2.fromOffset(56, 30), TextSize = 10, TextColor3 = T.DIM })
+    local rateB = box(pValues, "17.5", { Position = UDim2.new(1, -86, 0, 0), Size = UDim2.fromOffset(56, 30), Text = tostring(Cfg.dragonRate), TextXAlignment = Enum.TextXAlignment.Center })
+    lbl(pValues, "G", { Position = UDim2.new(1, -26, 0, 0), Size = UDim2.fromOffset(24, 30), TextSize = 11, TextColor3 = T.DIM })
+    rateB.FocusLost:Connect(function() local v = Logic.price(rateB.Text); if v then Cfg.dragonRate = v; markDirty() end; rateB.Text = tostring(Cfg.dragonRate) end)
+    local gl = btn(pValues, "GLOBAL MODIFIERS (apply to every brainrot)", T.SURF2, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, 26), TextSize = 10 })
+    local rows = scrollf(pValues, { Position = UDim2.fromOffset(0, 68), Size = UDim2.new(1, 0, 1, -68) }, 4)
+    local function render()
+        clearRows(rows)
+        local q = trim(search.Text):lower()
+        if #Catalog.brainrots == 0 then emptyRow(rows, "Datas.Animals could not be read: brainrot list empty."); return end
+        local shown = 0
+        for i, name in ipairs(Catalog.brainrots) do
+            local def = Animals[name]
+            local dn = type(def) == "table" and def.DisplayName and tostring(def.DisplayName) or name
+            if q == "" or name:lower():find(q, 1, true) or dn:lower():find(q, 1, true) then
+                shown = shown + 1
+                if shown > 90 then emptyRow(rows, "more results: refine the search"); break end
+                local it = itemFor(name)
+                local v = it and Logic.price(it.value)
+                local row = btn(rows, "", T.SURF, { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = i })
+                lbl(row, dn .. "   " .. Catalog.rarity[name], { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -140, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = v and T.TEXT or T.WARN })
+                lbl(row, v and (("%g %s%s"):format(math.floor(v * 100 + 0.5) / 100, it.unit == "D" and "Dragons" or "Grams", (#(it.rules or {}) > 0) and (" +" .. #it.rules) or "")) or "unset",
+                    { Position = UDim2.new(1, -130, 0, 0), Size = UDim2.fromOffset(120, 30), TextXAlignment = Enum.TextXAlignment.Right, TextSize = 10, TextColor3 = v and T.OK or T.WARN })
+                row.MouseButton1Click:Connect(function() Editor.open(name) end)
+            end
+        end
+    end
+    App.renderValues = render
+    search:GetPropertyChangedSignal("Text"):Connect(render)
+    gl.MouseButton1Click:Connect(function()
+        local f = panel(Overlay, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.94, 0, 0.7, 0), ZIndex = 30, BackgroundTransparency = 0.02 })
+        Overlay.Visible = true
+        lbl(f, "Global modifiers (multiply every brainrot)", { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -120, 0, 20), Font = Enum.Font.GothamBlack, TextSize = 13, ZIndex = 31 })
+        local close = btn(f, "DONE", T.ACC, { Size = UDim2.fromOffset(64, 24), Position = UDim2.new(1, -76, 0, 8), ZIndex = 31 })
+        close.MouseButton1Click:Connect(function() f:Destroy(); Overlay.Visible = false end)
+        local addT = btn(f, "+ TRAIT", T.SURF2, { Position = UDim2.fromOffset(14, 38), Size = UDim2.fromOffset(90, 24), ZIndex = 31 })
+        local addM = btn(f, "+ MUTATION", T.SURF2, { Position = UDim2.fromOffset(110, 38), Size = UDim2.fromOffset(90, 24), ZIndex = 31 })
+        local list = scrollf(f, { Position = UDim2.fromOffset(10, 70), Size = UDim2.new(1, -20, 1, -80), ZIndex = 31 }, 5)
+        local function rr()
+            clearRows(list)
+            for i, r in ipairs(Cfg.globalRules) do
+                local row = new("Frame", { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = i, BackgroundColor3 = T.SURF2, BorderSizePixel = 0, ZIndex = 31 }, list)
+                corner(row, 8); hlist(row, 4); pad(row, 6, 3)
+                lbl(row, r.kind:upper() .. " x", { Size = UDim2.fromOffset(78, 24), TextSize = 10, Font = Enum.Font.GothamBold, TextColor3 = T.CYAN, ZIndex = 32 })
+                local pb = btn(row, (#(r.names or {}) > 0) and table.concat(r.names, ", ") or "pick...", T.BG, { Size = UDim2.fromOffset(190, 24), ZIndex = 32, TextTruncate = Enum.TextTruncate.AtEnd })
+                pb.MouseButton1Click:Connect(function() App.pick(r.kind, r.kind == "trait" and Catalog.traits or Catalog.mutations, r.names or {}, function(o) r.names = o; markDirty(); pb.Text = #o > 0 and table.concat(o, ", ") or "pick..." end) end)
+                local vb = box(row, "0.5", { Size = UDim2.fromOffset(60, 24), Text = r.v and tostring(r.v) or "", TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 32 })
+                vb.FocusLost:Connect(function() local v = tonumber(vb.Text); if v and v > 0 and v < 1000 then r.v = v; markDirty() else vb.Text = r.v and tostring(r.v) or "" end end)
+                local del = btn(row, "×", T.BAD, { Size = UDim2.fromOffset(24, 24), ZIndex = 32 })
+                del.MouseButton1Click:Connect(function() table.remove(Cfg.globalRules, i); markDirty(); rr() end)
+            end
+        end
+        addT.MouseButton1Click:Connect(function() Cfg.globalRules[#Cfg.globalRules + 1] = { kind = "trait", mode = "mul", names = {} }; markDirty(); rr() end)
+        addM.MouseButton1Click:Connect(function() Cfg.globalRules[#Cfg.globalRules + 1] = { kind = "mutation", mode = "mul", names = {} }; markDirty(); rr() end)
+        rr()
+    end)
+end
+
+--------------------------------------------------------------------- GIVE PAGE
+do
+    local info = lbl(pGive, "Your placed brainrots. KEEP = never offered. My value overrides the real value for my own items.", { Size = UDim2.new(1, -100, 0, 30), TextSize = 10, TextColor3 = T.DIM, TextWrapped = true })
+    local refresh = btn(pGive, "RESCAN", T.SURF2, { Position = UDim2.new(1, -90, 0, 2), Size = UDim2.fromOffset(90, 26) })
+    local rows = scrollf(pGive, { Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 1, -34) }, 4)
+    local function render()
+        clearRows(rows)
+        local names = {}
+        for idx in pairs(Bot.inv.byIndex) do names[#names + 1] = idx end
+        table.sort(names)
+        if #names == 0 then emptyRow(rows, "Nothing scanned yet. Press RESCAN (needs the Synchronizer and your plot).") end
+        for i, idx in ipairs(names) do
+            local g = Cfg.give[idx] or {}
+            local row = panel(rows, { Size = UDim2.new(1, 0, 0, 34), LayoutOrder = i })
+            lbl(row, idx .. "  x" .. Bot.inv.byIndex[idx].count, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -230, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+            local mode = btn(row, g.mode == "keep" and "KEEP" or "OFFER", g.mode == "keep" and T.BAD or T.ACC, { Position = UDim2.new(1, -218, 0, 5), Size = UDim2.fromOffset(64, 24) })
+            local vb = box(row, "my value", { Position = UDim2.new(1, -148, 0, 5), Size = UDim2.fromOffset(78, 24), Text = g.v and tostring(g.v) or "", TextXAlignment = Enum.TextXAlignment.Center })
+            local ub = btn(row, g.unit == "G" and "Gram" or "Drag", T.SURF2, { Position = UDim2.new(1, -66, 0, 5), Size = UDim2.fromOffset(56, 24) })
+            local function cfg() Cfg.give[idx] = Cfg.give[idx] or {}; return Cfg.give[idx] end
+            mode.MouseButton1Click:Connect(function() local c = cfg(); c.mode = (c.mode == "keep") and "offer" or "keep"; markDirty(); render() end)
+            vb.FocusLost:Connect(function() local c = cfg(); local v = Logic.price(vb.Text); if v then c.v = v; c.unit = c.unit or "D" elseif trim(vb.Text) == "" then c.v = nil end; markDirty(); vb.Text = c.v and tostring(c.v) or "" end)
+            ub.MouseButton1Click:Connect(function() local c = cfg(); c.unit = (c.unit == "G") and "D" or "G"; ub.Text = c.unit == "G" and "Gram" or "Drag"; markDirty() end)
+        end
+    end
+    App.renderGive = render
+    refresh.MouseButton1Click:Connect(function() App.refreshInventory(); render() end)
+end
+
+--------------------------------------------------------------------- BLACKLIST PAGE
+do
+    local search = box(pBlack, "search...", { Size = UDim2.new(1, 0, 0, 30) })
+    lbl(pBlack, "Tap to cycle: off > HATED (value multiplied by Settings > hated factor) > BLOCKED (No Thanks, then decline).", { Position = UDim2.fromOffset(0, 33), Size = UDim2.new(1, 0, 0, 26), TextSize = 10, TextColor3 = T.DIM, TextWrapped = true })
+    local rows = scrollf(pBlack, { Position = UDim2.fromOffset(0, 62), Size = UDim2.new(1, 0, 1, -62) }, 6)
+    local function section(title, names, map, order, limit)
+        lbl(rows, title, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = order, Font = Enum.Font.GothamBlack, TextColor3 = T.ACC })
+        local grid = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = order + 1 }, rows)
+        new("UIGridLayout", { CellSize = UDim2.new(0.5, -4, 0, 26), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder }, grid)
+        local q, shown = trim(search.Text):lower(), 0
+        for i, name in ipairs(names) do
+            local l = lvl(map, name)
+            if (q == "" and (not limit or l > 0)) or (q ~= "" and name:lower():find(q, 1, true)) then
+                shown = shown + 1; if shown > 80 then break end
+                local b = btn(grid, name .. (l == 1 and "  (hated)" or l == 2 and "  (BLOCKED)" or ""), l == 2 and T.BAD or l == 1 and T.WARN or T.SURF2, { LayoutOrder = i, TextTruncate = Enum.TextTruncate.AtEnd, TextSize = 10 })
+                b.MouseButton1Click:Connect(function()
+                    local nl = (l + 1) % 3
+                    for k in pairs(map) do if k:lower() == name:lower() then map[k] = nil end end
+                    if nl > 0 then map[name] = nl end
+                    markDirty(); App.renderBlack()
+                end)
+            end
+        end
+        if shown == 0 then lbl(grid, limit and "search to add brainrots" or "none", { TextColor3 = T.DIM, TextSize = 10 }) end
+    end
+    function App.renderBlack()
+        clearRows(rows)
+        section("MUTATIONS", Catalog.mutations, Cfg.black.mutations, 1)
+        section("TRAITS", Catalog.traits, Cfg.black.traits, 3)
+        section("BRAINROTS", Catalog.brainrots, Cfg.black.brainrots, 5, true)
+    end
+    search:GetPropertyChangedSignal("Text"):Connect(function() App.renderBlack() end)
+end
+
+--------------------------------------------------------------------- PREFS PAGE
+do
+    local seg = new("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 }, pPrefs)
+    hlist(seg, 4)
+    local segBtns, subs = {}, {}
+    local function showSub(name)
+        for k, f in pairs(subs) do f.Visible = (k == name) end
+        for k, b in pairs(segBtns) do b.BackgroundColor3 = (k == name) and T.ACC or T.SURF2 end
+    end
+    for i, p in ipairs({ { "items", "WANTED BRAINROTS" }, { "value", "VALUE TARGETS" } }) do
+        segBtns[p[1]] = btn(seg, p[2], T.SURF2, { Size = UDim2.new(0.5, -2, 1, 0), LayoutOrder = i, TextSize = 10 })
+        subs[p[1]] = new("Frame", { Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 1, -34), BackgroundTransparency = 1, Visible = false }, pPrefs)
+        segBtns[p[1]].MouseButton1Click:Connect(function() showSub(p[1]) end)
+    end
+    local renderItems, renderValue
+
+    do -- wanted brainrots
+        local pi = subs.items
+        local search = box(pi, "add a brainrot you really want...", { Size = UDim2.new(1, 0, 0, 30) })
+        local rows = scrollf(pi, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36) }, 4)
+        local function has(n) for _, p in ipairs(Cfg.prefs) do if p:lower() == n:lower() then return true end end return false end
+        renderItems = function()
+            clearRows(rows)
+            toggleRow(rows, "Only invite owners who hold a wanted brainrot", function() return S.onlyPrefs end, function(v) S.onlyPrefs = v; markDirty() end, 0)
+            lbl(rows, "WANTED (invited first; never refused as 'not priced')", { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 1, Font = Enum.Font.GothamBlack, TextColor3 = T.ACC, TextSize = 11 })
+            for i, p in ipairs(Cfg.prefs) do
+                local b = btn(rows, p .. "    ×", T.SURF2, { Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 2 + i })
+                b.MouseButton1Click:Connect(function() table.remove(Cfg.prefs, i); markDirty(); renderItems() end)
+            end
+            local q = trim(search.Text):lower()
+            if q ~= "" then
+                lbl(rows, "SEARCH RESULTS", { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 100, Font = Enum.Font.GothamBlack, TextColor3 = T.CYAN, TextSize = 11 })
+                local shown = 0
+                for i, name in ipairs(Catalog.brainrots) do
+                    if not has(name) and name:lower():find(q, 1, true) then
+                        shown = shown + 1; if shown > 12 then break end
+                        local b = btn(rows, "+ " .. name .. "  (" .. Catalog.rarity[name] .. ")", T.SURF, { Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 100 + i })
+                        b.MouseButton1Click:Connect(function() Cfg.prefs[#Cfg.prefs + 1] = name; markDirty(); search.Text = ""; renderItems() end)
+                    end
+                end
+            end
+        end
+        search:GetPropertyChangedSignal("Text"):Connect(function() renderItems() end)
+    end
+
+    do -- value targets: "an owner whose 1..N brainrots add up to X"
+        local pv = subs.value
+        lbl(pv, "Invite owners whose base holds up to N brainrots that add up to your target value. Matches are invited first.", { Size = UDim2.new(1, 0, 0, 28), TextSize = 10, TextColor3 = T.DIM, TextWrapped = true })
+        local valBox = box(pv, "value, e.g. 5", { Position = UDim2.fromOffset(0, 32), Size = UDim2.fromOffset(100, 30), TextXAlignment = Enum.TextXAlignment.Center })
+        local unit = "G"
+        local unitB = btn(pv, "Garama", T.SURF2, { Position = UDim2.fromOffset(106, 32), Size = UDim2.fromOffset(80, 30) })
+        local addB = btn(pv, "ADD TARGET", T.ACC, { Position = UDim2.fromOffset(192, 32), Size = UDim2.fromOffset(110, 30) })
+        local rows = scrollf(pv, { Position = UDim2.fromOffset(0, 68), Size = UDim2.new(1, 0, 1, -68) }, 4)
+        renderValue = function()
+            clearRows(rows)
+            local o = 0
+            local function n() o = o + 1; return o end
+            if #Cfg.wants == 0 then emptyRow(rows, "No targets yet. Example: 5 Garama finds owners whose 1 to 3 brainrots total about 5 Garama.") end
+            for i, w in ipairs(Cfg.wants) do
+                local row = panel(rows, { Size = UDim2.new(1, 0, 0, 36), LayoutOrder = n() })
+                local g = (w.unit == "D") and (w.value * Cfg.dragonRate) or w.value
+                lbl(row, ("%g %s  =  %.2f Garama"):format(w.value, w.unit == "D" and "Drag" or "Garama", g), { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -150, 1, 0), Font = Enum.Font.GothamBold, TextTruncate = Enum.TextTruncate.AtEnd })
+                local onB = btn(row, w.on ~= false and "ON" or "OFF", w.on ~= false and T.ACC or T.SURF2, { Position = UDim2.new(1, -104, 0, 6), Size = UDim2.fromOffset(54, 24) })
+                local del = btn(row, "×", T.BAD, { Position = UDim2.new(1, -44, 0, 6), Size = UDim2.fromOffset(34, 24) })
+                onB.MouseButton1Click:Connect(function() w.on = not (w.on ~= false); markDirty(); renderValue() end)
+                del.MouseButton1Click:Connect(function() table.remove(Cfg.wants, i); markDirty(); renderValue() end)
+            end
+            toggleRow(rows, "Only invite owners that match a target", function() return S.onlyWants end, function(v) S.onlyWants = v; markDirty(); Bot.epoch = Bot.epoch + 1 end, n())
+            stepper(rows, "Match tolerance (+/- % of target)", function() return S.wantTol end, function(v) S.wantTol = v end, 1, 0, 30, "%d%%", n())
+            stepper(rows, "Max brainrots per match", function() return S.wantMax end, function(v) S.wantMax = v end, 1, 1, 3, "%d", n())
+            lbl(rows, "LIVE MATCHES (this server, Master must be on)", { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = n(), Font = Enum.Font.GothamBlack, TextColor3 = T.CYAN, TextSize = 11 })
+            local m = Bot.matches or {}
+            if #m == 0 then lbl(rows, "none yet", { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = n(), TextColor3 = T.DIM, TextSize = 10 }) end
+            for i = 1, math.min(#m, 12) do
+                lbl(rows, m[i], { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = n(), TextWrapped = true, TextSize = 10 })
+            end
+        end
+        unitB.MouseButton1Click:Connect(function() unit = (unit == "G") and "D" or "G"; unitB.Text = unit == "D" and "Dragon" or "Garama" end)
+        addB.MouseButton1Click:Connect(function()
+            local v = Logic.price(valBox.Text)
+            if not v or #Cfg.wants >= 8 then return end
+            Cfg.wants[#Cfg.wants + 1] = { value = v, unit = unit, on = true }
+            valBox.Text = ""; markDirty(); renderValue()
+        end)
+    end
+    App.renderPrefs = function() renderItems(); renderValue() end
+    showSub("items")
+end
+
+--------------------------------------------------------------------- SETTINGS PAGE
+do
+    local rows = scrollf(pSet, { Size = UDim2.fromScale(1, 1) }, 5)
+    local o = 0
+    local function n() o = o + 1; return o end
+    local function sec(t) lbl(rows, t, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = n(), Font = Enum.Font.GothamBlack, TextColor3 = T.ACC, TextSize = 11 }) end
+    local function bump() Bot.epoch = Bot.epoch + 1 end
+    local function st(label, key, step, lo, hi, f) stepper(rows, label, function() return S[key] end, function(v) S[key] = v; bump() end, step, lo, hi, f, n()) end
+    sec("SAFETY")
+    setToggle(rows, "Dry run (log only, no clicks, no chat)", "dryRun", n(), bump)
+    setToggle(rows, "Start Master automatically on execute", "autoStart", n())
+    sec("AUTOMATION")
+    setToggle(rows, "Auto-invite owners", "autoInvite", n(), bump)
+    setToggle(rows, "Auto-accept incoming trade requests", "autoAcceptInvites", n(), bump)
+    setToggle(rows, "Auto-offer my items", "autoOffer", n(), bump)
+    setToggle(rows, "Auto-Ready", "autoReady", n(), bump)
+    setToggle(rows, "Auto-Accept (separate from Ready)", "autoConfirm", n(), bump)
+    setToggle(rows, "Auto-hop when nobody is worth inviting", "autoHop", n(), bump)
+    sec("WHEN THEY DO NOT RESPOND")
+    st("Wait for them to accept my invite", "inviteWait", 1, 5, 30, "%ds")
+    st("Decline after this long without a move", "idleCancel", 1, 5, 60, "%ds")
+    st("Add More asks before giving up", "maxAsks", 1, 1, 10, "%d")
+    setToggle(rows, "No Thanks on items I have not priced", "declineUnpriced", n(), bump)
+    sec("TIMING")
+    st("Wait before chat/card action", "actDelay", 0.1, 0.5, 5, "%.1fs")
+    st("Their offer must sit still before Ready", "readyHold", 1, 2, 30, "%ds")
+    st("Wait after Ready before Accept", "acceptDelay", 1, 2, 30, "%ds")
+    st("Extra hold after a big removal (scam guard)", "baitHold", 1, 5, 60, "%ds")
+    st("Removal that triggers scam guard", "baitDrop", 5, 5, 90, "%d%%")
+    st("Max offer changes before giving up", "maxChanges", 1, 5, 60, "%d")
+    sec("VALUE")
+    st("Accept if their value is at least (100 - x)%", "tolPct", 1, 0, 30, "%d%%")
+    st("Hated factor", "hatedMult", 0.05, 0.1, 1, "%.2f")
+    st("Max items I put in", "maxItems", 1, 1, 12, "%d")
+    sec("INVITES AND HOPS")
+    st("Cooldown before inviting the same owner again", "inviteCooldown", 30, 30, 900, "%ds")
+    st("Idle seconds before hopping", "hopAfter", 5, 10, 180, "%ds")
+    setToggle(rows, "Hop to the busiest server first", "hopBusy", n())
+    sec("CHAT")
+    local msg = box(rows, "opening message ({v} value, {u} unit). Empty = send nothing.", { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = n(), Text = S.openMsg })
+    msg.FocusLost:Connect(function() S.openMsg = msg.Text; markDirty() end)
+    sec("TOOLS")
+    local dump = btn(rows, "COPY TRADE DUMP (open a trade first)", T.SURF2, { Size = UDim2.new(1, 0, 0, 30), LayoutOrder = n() })
+    dump.MouseButton1Click:Connect(function() App.dumpTrade(dump) end)
+end
+
+--------------------------------------------------------------------- TRADE ENGINE
+local function child(r, a, b) local x = r and r:FindFirstChild(a); return x and x:FindFirstChild(b) end
+local function fireActivated(b)
+    if not b or not b.Parent then return false end
+    if type(firesignal) ~= "function" then log("executor has no firesignal", "error"); return false end
+    local ok, err = pcall(firesignal, b.Activated)
+    if not ok then log("click failed: " .. tostring(err), "error") end
+    return ok
+end
+local function getTradeRoot() -- [OLD]
+    local pg = LP:FindFirstChild("PlayerGui"); local outer = pg and pg:FindFirstChild("TradeLiveTrade")
+    local r = outer and outer:FindFirstChild("TradeLiveTrade")
+    return (r and r.Visible) and r or nil
+end
+local function inPlaza() -- [DUMP] ServerData.IsTradePlaza() is called with a dot in the portal controller
+    if not ServerData or type(ServerData.IsTradePlaza) ~= "function" then return true end
+    local ok, v = pcall(ServerData.IsTradePlaza)
+    return (not ok) or v == true
+end
+local function sortedKeys(t)
+    local ks = {}
+    for k in pairs(t) do ks[#ks + 1] = k end
+    table.sort(ks, function(a, b) local x, y = tonumber(a), tonumber(b); if x and y then return x < y end return tostring(a) < tostring(b) end)
+    return ks
+end
+local function parseOffer(rec, uid) -- [OLD] field names; [ASSUME] brainrot records have Index/Mutation/Traits like base items
+    local raw = (type(rec) == "table" and type(rec.offer) == "table") and rec.offer or {}
+    local o = { userId = uid, username = type(rec) == "table" and rec.username or nil, ready = type(rec) == "table" and rec.ready, brainrots = {}, skins = {}, gears = {} }
+    if type(raw.brainrots) == "table" then
+        for _, k in ipairs(sortedKeys(raw.brainrots)) do
+            local b = raw.brainrots[k]
+            if type(b) == "table" and b.Index ~= nil and #o.brainrots < 60 then
+                local traits = {}
+                if type(b.Traits) == "table" then for _, tr in ipairs(b.Traits) do if #traits < 8 then traits[#traits + 1] = tostring(tr) end end end
+                local mut = Logic.noneIfBlank(b.Mutation); local def = Animals[b.Index]
+                local gen = genFromParts(b.Index, mut, traits)
+                o.brainrots[#o.brainrots + 1] = { index = tostring(b.Index), display = type(def) == "table" and def.DisplayName and tostring(def.DisplayName) or nil,
+                    mutation = mut, traits = traits, gen = gen, key = Logic.itemKey(b.Index, mut, gen), slot = b.IndexOnPlot ~= nil and tostring(b.IndexOnPlot) or "" }
+            end
+        end
+    end
+    if type(raw.baseSkins) == "table" then for _, k in ipairs(sortedKeys(raw.baseSkins)) do local s = raw.baseSkins[k]; if type(s) == "table" and s.SkinName ~= nil and #o.skins < 60 then o.skins[#o.skins + 1] = tostring(s.SkinName) end end end
+    if type(raw.gears) == "table" then for _, k in ipairs(sortedKeys(raw.gears)) do local g = raw.gears[k]; if type(g) == "table" and g.GearName ~= nil and #o.gears < 60 then o.gears[#o.gears + 1] = tostring(g.GearName) end end end
+    return o
+end
+local function readTrade() -- returns {me=,them=,rev=} or nil, reason
+    if not ReplicatorClient then return nil, "ReplicatorClient not loaded" end
+    local ok, data = pcall(function() local doc = ReplicatorClient.get(("Trade_%s"):format(LP.UserId)); return doc and doc:TryIndex({ "active", "data" }) end)
+    if not ok or type(data) ~= "table" then return nil, "no trade document" end
+    local users, players = data.users, data.players
+    if type(users) ~= "table" or type(players) ~= "table" then return nil, "no users/players in trade data" end
+    local myIdx, otherIdx
+    for idx, uid in pairs(users) do if uid == LP.UserId then myIdx = idx else otherIdx = idx end end
+    if otherIdx == nil then return nil, "partner not found in users" end
+    local function rec(i) return players[i] or players[tostring(i)] or players[tonumber(i) or -1] end
+    return { me = parseOffer(myIdx and rec(myIdx), LP.UserId), them = parseOffer(rec(otherIdx), users[otherIdx]), rev = tonumber(data.lastChange) }
+end
+-- unpriced = no price (blocks Ready); unwanted = unpriced AND not on my Wanted list (candidates for No Thanks)
+local function evalOffer(off, mine)
+    local r = { items = {}, total = 0, unpriced = {}, unwanted = {}, bad = nil, sigs = {} }
+    for _, b in ipairs(off.brainrots) do
+        local ctx = { index = b.index, mutation = b.mutation, traits = b.traits, gen = b.gen }
+        local v, why = valueOfCtx(ctx, mine)
+        local name = b.display or b.index
+        local bad = badReason(ctx)
+        if bad then r.bad = name .. " (" .. bad .. ")" end
+        r.items[#r.items + 1] = { name = name, value = v, why = why }
+        if v then r.total = r.total + v
+        else
+            r.unpriced[#r.unpriced + 1] = name
+            if not isPref(b.index) then r.unwanted[#r.unwanted + 1] = name end
+        end
+        local tr = table.clone(b.traits); table.sort(tr)
+        r.sigs[#r.sigs + 1] = b.key .. "/" .. b.slot .. "/" .. table.concat(tr, ",")
+    end
+    for _, s in ipairs(off.skins) do
+        r.items[#r.items + 1] = { name = "Base skin: " .. s, why = "not priced" }; r.unpriced[#r.unpriced + 1] = "Base skin: " .. s; r.unwanted[#r.unwanted + 1] = "Base skin: " .. s; r.sigs[#r.sigs + 1] = "skin/" .. s
+    end
+    for _, g in ipairs(off.gears) do
+        r.items[#r.items + 1] = { name = "Gear: " .. g, why = "not priced" }; r.unpriced[#r.unpriced + 1] = "Gear: " .. g; r.unwanted[#r.unwanted + 1] = "Gear: " .. g; r.sigs[#r.sigs + 1] = "gear/" .. g
+    end
+    table.sort(r.sigs)
+    r.sig = table.concat(r.sigs, "|"); r.count = #r.items
+    r.priced = r.count > 0 and #r.unpriced == 0 and not r.bad
+    return r
+end
+
+-- bases [OLD]
+local function findPlot(username)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots or not Sync then return nil end
+    local player, fallback = Players:FindFirstChild(username), nil
+    for _, c in ipairs(plots:GetChildren()) do
+        local ok, t = pcall(function() return Sync:GetTableFromChannel(c.Name) end)
+        if ok and type(t) == "table" and t.Owner and type(t.AnimalList) == "table" then
+            local nm = ownerName(t)
+            if nm == username then return t end
+            if player and typeof(t.Owner) ~= "Instance" and nm == player.DisplayName then fallback = t end
+        end
+    end
+    return fallback
+end
+local function snapshot(t)
+    if not t then return nil end
+    local snap = { entries = {}, counts = {} }
+    for _, a in pairs(t.AnimalList) do
+        if type(a) == "table" and a.Index and a.Index ~= "Empty" then
+            local traits = {}
+            if type(a.Traits) == "table" then for _, tr in ipairs(a.Traits) do traits[#traits + 1] = tostring(tr) end end
+            local mut = Logic.noneIfBlank(a.Mutation)
+            local gen = genFromParts(a.Index, mut, traits)
+            local def = Animals[a.Index]
+            local e = { index = tostring(a.Index), display = type(def) == "table" and def.DisplayName and tostring(def.DisplayName) or nil, mutation = mut, gen = gen, traits = traits, key = Logic.itemKey(a.Index, mut, gen) }
+            snap.entries[#snap.entries + 1] = e
+            snap.counts[e.key] = (snap.counts[e.key] or 0) + 1
+        end
+    end
+    return snap
+end
+function App.refreshInventory()
+    local snap = snapshot(findPlot(LP.Name))
+    if not snap then return false end
+    local inv = { entries = snap.entries, byIndex = {}, total = 0, garama = 0, dragons = 0 }
+    for _, e in ipairs(snap.entries) do
+        local b = inv.byIndex[e.index]; if not b then b = { count = 0 }; inv.byIndex[e.index] = b end
+        b.count = b.count + 1
+        local v = valueOfCtx(e, false); if v then inv.total = inv.total + v end
+        if not e.mutation then
+            if e.index:lower() == CUR_MAIN:lower() then inv.garama = inv.garama + 1 elseif e.index:lower() == CUR_SEC:lower() then inv.dragons = inv.dragons + 1 end
+        end
+    end
+    Bot.inv = inv
+    return true
+end
+local function offerables() -- my items I am willing to put in, with my value
+    local out = {}
+    for _, e in ipairs(Bot.inv.entries) do
+        local g = Cfg.give[e.index]
+        if not (g and g.mode == "keep") then
+            local v = valueOfCtx(e, true)
+            if v and not badReason(e) then out[#out + 1] = { value = v, ref = e } end
+        end
+    end
+    table.sort(out, function(a, b) return a.value > b.value end)
+    Bot.stats.offerable = #out
+    return out
+end
+
+-- chat and preset cards. [DUMP] preset texts and cooldowns come from TradingFlags; [ASSUME] where the buttons live under Chat.
+local function letters(s) return (tostring(s):lower():gsub("[^%a]", "")) end
+local FALLBACK_PRESETS = { "Add More", "L Trade", "Last Offer", "Deal?", "Fair Trade", "No Thanks" } -- text of the [DUMP] defaults without emoji
+local PRESET_KEY = { add = "addmore", nothanks = "nothanks", fair = "fairtrade", last = "lastoffer", deal = "deal" }
+local function presetList()
+    local ok, l = pcall(function() return TradingFlags.SignPresets:Get() end)
+    return (ok and type(l) == "table" and #l > 0) and l or FALLBACK_PRESETS
+end
+local function presetCooldown()
+    local ok, v = pcall(function() return TradingFlags.SignPresetCooldown:Get() end)
+    return (ok and type(v) == "number") and v or 5
+end
+local function typedChat(msg)
+    local pg = LP:FindFirstChild("PlayerGui")
+    local tl = pg and pg:FindFirstChild("TradeLiveTrade"); tl = tl and tl:FindFirstChild("TradeLiveTrade")
+    local chat = tl and tl.Visible and tl:FindFirstChild("Chat")
+    if not chat then return false end
+    for _, k in ipairs({ "NormalChat", "RestrictedChat" }) do
+        local c = chat:FindFirstChild(k)
+        if c and c.Visible then
+            local holder = c:FindFirstChild("ChatBox")
+            local tb = holder and (holder:IsA("TextBox") and holder or holder:FindFirstChildWhichIsA("TextBox"))
+            if tb then
+                return (pcall(function()
+                    tb.Text = msg
+                    if type(firesignal) == "function" then firesignal(tb.FocusLost, true, Enum.KeyCode.Return) end
+                end))
+            end
+        end
+    end
+    return false
+end
+local lastPresetAt = 0
+-- kind: add | nothanks | fair | last | deal. "deal" is refused unless manual=true (the bot never presses Deal).
+-- Tries the preset card first, then types the preset text into the chat box.
+function App.sendPreset(kind, manual)
+    if kind == "deal" and not manual then return false, "Deal is never automatic" end
+    local want = PRESET_KEY[kind]; if not want then return false, "unknown preset" end
+    if os.clock() - lastPresetAt < presetCooldown() + 0.5 then return false, "preset cooldown" end
+    local r = getTradeRoot(); local chat = r and r:FindFirstChild("Chat")
+    if not chat then return false, "no Chat frame" end
+    local text
+    for _, p in ipairs(presetList()) do if letters(p) == want then text = p end end
+    for _, d in ipairs(chat:GetDescendants()) do -- card buttons: match by visible letters
+        if d:IsA("GuiButton") and d.Visible then
+            local hit = letters(d:IsA("TextButton") and d.Text or "") == want
+            if not hit then for _, x in ipairs(d:GetDescendants()) do if x:IsA("TextLabel") and letters(x.Text) == want then hit = true end end end
+            if hit and fireActivated(d) then lastPresetAt = os.clock(); return true, "card" end
+        end
+    end
+    if text and typedChat((text:gsub("[^%w%s%?!]", ""):gsub("^%s+", ""))) then lastPresetAt = os.clock(); return true, "typed" end
+    return false, "no card or chat box found: use Settings > COPY TRADE DUMP"
+end
+
+-- trade state machine
+local trade
+local lastNote
+local function note(msg, level) if msg ~= lastNote then lastNote = msg; log(msg, level) end; Bot.stateSub = msg end
+local function revNow() local d = readTrade(); return d and d.rev end
+local function still(t, epoch) return alive() and Bot.master and Bot.epoch == epoch and trade == t and getTradeRoot() == t.root end
+local function act(t, desc, fn)
+    if S.dryRun then if not t.logged[desc] then t.logged[desc] = true; log("[dry run] would: " .. desc, "warn") end return false end
+    return fn()
+end
+local function scanMyCards(frame, owner)
+    local cards, complete = {}, frame ~= nil
+    if not frame then return cards, false end
+    for _, ch in ipairs(frame:GetChildren()) do
+        if ch:IsA("GuiObject") and ch.Visible then
+            local spacer = ch:FindFirstChild("Spacer"); local holder = spacer or ch
+            local title = holder:FindFirstChild("Title") or ch:FindFirstChild("Title", true)
+            local name = (title and title:IsA("TextLabel")) and Logic.clean(title.Text) or ""
+            if name ~= "" and spacer and spacer:IsA("GuiButton") then
+                local genText
+                for _, d in ipairs(ch:GetDescendants()) do if d:IsA("TextLabel") then local s = Logic.clean(d.Text); if Logic.parseGen(s) then genText = s end end end
+                local matches, want = {}, name:lower()
+                for _, e in ipairs(owner and owner.entries or {}) do if e.index:lower() == want or (e.display and e.display:lower() == want) then matches[#matches + 1] = e end end
+                local found = owner and Logic.resolve(matches, genText) or nil
+                cards[#cards + 1] = { spacer = spacer, name = name, key = found and found.key }
+            elseif spacer or title then complete = false end
+        end
+    end
+    return cards, complete
+end
+local function runOffer(t, epoch, keys)
+    for _, key in ipairs(keys) do
+        task.wait(1.5)
+        if not still(t, epoch) then return false end
+        local cards = scanMyCards(child(t.root, "Your", "ScrollingFrame"), snapshot(findPlot(LP.Name)))
+        local card
+        for _, c in ipairs(cards) do if c.key == key and not t.clicked[c.spacer] then card = c; break end end
+        if not card then log("No card for " .. key .. " in your list", "warn"); return false end
+        t.clicked[card.spacer] = true
+        local before = revNow()
+        if not fireActivated(card.spacer) then return false end
+        local started = os.clock()
+        while still(t, epoch) and revNow() == before and os.clock() - started < 4 do task.wait(0.1) end
+        if not still(t, epoch) then return false end
+        if revNow() == before then log("Click on " .. key .. " not acknowledged", "error"); return false end
+        log("Offered " .. key, "success")
+    end
+    return true
+end
+local function newTrade(r, partnerId, name)
+    return { root = r, partnerId = partnerId, name = name or "?", sig = nil, sigAt = os.clock(), themSig = nil, themAt = os.clock(), prevTotal = nil, suspectUntil = 0, changes = 0,
+        offering = false, offered = false, offeredAt = nil, failed = false, giveUp = nil, cancelAt = 0, iCancelled = false,
+        asks = 0, askAt = 0, readyAt = 0, rdyRev = nil, rdyAt = 0, confirming = false,
+        badSig = nil, noThanksSent = false, declinedAt = nil, nthAt = 0, nthTries = 0,
+        logged = {}, clicked = {}, before = snapshot(findPlot(LP.Name)), openedAt = os.clock() }
+end
+local function closeTrade(t)
+    Bot.plan[(t.name or ""):lower()] = nil
+    Bot.plan["#" .. tostring(tonumber(t.partnerId) or "")] = nil
+    Bot.sentAt[t.name or "?"] = os.time() -- cooldown restarts from the end of the trade
+    trade = nil; lastNote = nil
+    Bot.state = Bot.master and "SCANNING" or "OFF"; Bot.stateSub = "Trade window closed"
+    log("Trade window closed with " .. tostring(t.name) .. (t.iCancelled and " (I pressed Cancel)" or ""))
+    task.delay(3, function()
+        if not alive() then return end
+        local after, before = snapshot(findPlot(LP.Name)), t.before
+        if after and before then
+            local changed = false
+            for k, n in pairs(before.counts) do if after.counts[k] ~= n then changed = true end end
+            for k, n in pairs(after.counts) do if before.counts[k] ~= n then changed = true end end
+            if changed then Bot.stats.deals = Bot.stats.deals + 1; log("Trade completed with " .. tostring(t.name) .. ": your base changed", "success")
+            else log(("No base change seen after the trade with %s: %s"):format(tostring(t.name), t.iCancelled and "I cancelled it" or "they cancelled, declined or left, or the base has not updated yet"), "warn") end
+        end
+        App.refreshInventory()
+    end)
+end
+-- Cancel is retried every 3s until the trade window closes.
+local function cancelTrade(t, r, why)
+    local now = os.clock()
+    if now - t.cancelAt < 3 then return false end
+    t.cancelAt = now
+    if not S.dryRun and not t.logged["cx" .. why] then t.logged["cx" .. why] = true; log("Declining the trade: " .. why, "warn") end
+    return act(t, "decline trade (" .. why .. ")", function() t.iCancelled = true; return fireActivated(child(r, "Other", "Cancel")) end)
+end
+-- They are below what I need: ask with a preset (card first, chat text as fallback). If they do not add within idleCancel, give up.
+local function askForMore(t, uname, now, calm, haveTxt, needTxt)
+    if t.asks > 0 and now - t.askAt >= S.idleCancel and t.themAt <= t.askAt then
+        t.giveUp = ("@%s did not add after Add More (%ds)"):format(uname, S.idleCancel); return
+    end
+    if t.asks >= S.maxAsks then
+        if now - math.max(t.askAt, t.themAt) >= S.idleCancel then t.giveUp = "they never reached the needed value" end
+        return
+    end
+    if calm >= S.actDelay and (t.asks == 0 or t.themAt > t.askAt) then
+        t.asks = t.asks + 1; t.askAt = now
+        log(("@%s is at %s / %s: asking for more (%d/%d)"):format(uname, haveTxt, needTxt, t.asks, S.maxAsks))
+        act(t, "send Add More #" .. t.asks, function() local ok, how = App.sendPreset("add"); if ok then log("Add More sent (" .. how .. ")") else log("Add More not sent: " .. tostring(how), "warn") end return ok end)
+    end
+end
+local function tradeStep()
+    local r = getTradeRoot()
+    if not r then
+        if trade then closeTrade(trade) end
+        App.setMeter(nil, nil, "No trade open", T.DIM)
+        return
+    end
+    local data, err = readTrade()
+    if not data then note("Trade data unavailable: " .. tostring(err), "warn"); return end
+    local them, mine = evalOffer(data.them, false), evalOffer(data.me, true)
+    local uname = data.them.username and tostring(data.them.username) or "?"
+    local reject -- something in their offer I do not want: blocked, or (optionally) not priced and not on my wanted list
+    if them.bad then reject = "blocked " .. them.bad
+    elseif S.declineUnpriced and them.unwanted[1] then reject = "not priced: " .. them.unwanted[1] end
+    local verdictText = reject and ("No thanks: " .. reject) or (them.count == 0 and ((trade and trade.role == "sent") and "My offer goes in first, then they add" or "Waiting for their items"))
+        or (#them.unpriced > 0 and ("Price needed: " .. them.unpriced[1])) or "All their items priced"
+    App.setMeter(them.count > 0 and them.total or nil, mine.count > 0 and mine.total or nil, verdictText, reject and T.BAD or them.priced and T.OK or T.WARN)
+    if not Bot.master or not inPlaza() then return end
+    if not trade or trade.root ~= r or trade.partnerId ~= data.them.userId then
+        if trade then closeTrade(trade) end
+        trade = newTrade(r, data.them.userId, uname); lastNote = nil
+        local pid = tonumber(data.them.userId)
+        local invitedAt = Bot.invited[uname:lower()] or (pid and Bot.invitedId[pid])
+        local pk = Bot.plan[uname:lower()] or Bot.plan["#" .. tostring(pid or "")]
+        local acceptedTheirs = os.clock() - Bot.acceptedAt <= 20 -- I pressed Accept on an incoming request just now
+        local recent = invitedAt == nil or os.clock() - invitedAt <= S.inviteCooldown
+        trade.role = ((invitedAt or pk) and recent and not acceptedTheirs) and "sent" or "received"
+        Bot.invited[uname:lower()] = nil; if pid then Bot.invitedId[pid] = nil end
+        local planText = pk and (pk.entry and ("plan: offer " .. tostring(pk.entry.display or pk.entry.index)) or ("plan: target " .. disp(pk.V))) or "no plan"
+        log(("Trade opened with %s (%s; %s)"):format(uname, trade.role == "sent" and "I sent the request: I offer first" or "they sent it: they offer first, I wait", planText), "success")
+        Bot.state = "IN TRADE"
+    end
+    local t, epoch, now = trade, Bot.epoch, os.clock()
+    t.name = uname
+    if them.sig ~= t.themSig then t.themSig = them.sig; t.themAt = now end -- when THEIR side last changed
+    local combined = them.sig .. "##" .. mine.sig
+    if combined ~= t.sig then
+        if t.sig then
+            t.changes = t.changes + 1
+            if t.prevTotal and them.total < t.prevTotal * (1 - S.baitDrop / 100) then
+                t.suspectUntil = now + S.baitHold; log(("Scam guard: their offer dropped %s -> %s, holding %ds"):format(disp(t.prevTotal), disp(them.total), S.baitHold), "warn")
+            end
+        end
+        t.sig = combined; t.sigAt = now; t.prevTotal = them.total
+    end
+    local calm = now - t.sigAt
+    -- Manual takeover: once I put items in or press Ready myself, the script never cancels, declines or presses anything in this trade.
+    if not t.manual then
+        local yr = child(r, "Your", "Ready")
+        if (mine.count > 0 and not t.offering and not t.offered and not t.failed) or (yr and yr.Visible and not t.scriptReady) then
+            t.manual = true
+            log("Manual trade: you changed your side or pressed Ready yourself, so the script hands off and will not cancel or press anything", "warn")
+        end
+    end
+    if t.manual then Bot.stateSub = "Manual trade (script hands off). " .. verdictText; return end
+    if t.changes > S.maxChanges and not t.giveUp then t.giveUp = "too many offer changes"; log("Too many offer changes", "error") end
+    if t.giveUp then cancelTrade(t, r, t.giveUp); return end
+
+    -- A. something I do not want: No Thanks, then decline if it is still there after idleCancel
+    if reject then
+        if t.badSig ~= them.sig then t.badSig = them.sig; t.noThanksSent = false; t.declinedAt = nil; t.nthTries = 0 end
+        if not t.noThanksSent and calm >= S.actDelay and now - t.nthAt >= 2 then
+            t.nthAt = now; t.nthTries = t.nthTries + 1
+            if t.nthTries == 1 then log("Not taking this (" .. reject .. "): sending No Thanks", "warn") end
+            local sent = act(t, "send No Thanks", function()
+                local ok, how = App.sendPreset("nothanks")
+                if ok then log("No Thanks sent (" .. how .. ")") else log("No Thanks not sent: " .. tostring(how), "warn") end
+                return ok
+            end)
+            if sent or S.dryRun or t.nthTries >= 3 then t.noThanksSent = true; t.declinedAt = now end
+        end
+        if t.declinedAt and now - t.declinedAt >= S.idleCancel then t.giveUp = "they kept something I do not want (" .. reject .. ")" end
+        return
+    end
+    t.badSig = nil; t.noThanksSent = false; t.declinedAt = nil; t.nthTries = 0
+
+    -- B. silent partner: nothing from them within idleCancel of the trade opening / my offer going in
+    if them.count == 0 and not t.offering and now - math.max(t.openedAt, t.offeredAt or 0) >= S.idleCancel then
+        t.giveUp = ("@%s put nothing in for %ds"):format(uname, S.idleCancel); return
+    end
+
+    -- invite plan: expires after the invite cooldown so an old invite cannot steer a later trade
+    local planKey = uname:lower()
+    local plan = Bot.plan[planKey] or Bot.plan["#" .. tostring(tonumber(t.partnerId) or "")]
+    if plan and os.time() - plan.at > S.inviteCooldown then Bot.plan[planKey] = nil; plan = nil end
+    if t.role ~= "sent" then plan = nil end -- a request I accepted never uses an old invite plan
+
+    -- 1. place my items
+    if S.autoOffer and not t.offering and not t.offered and not t.failed and mine.count == 0 then
+        local keys
+        if plan and plan.entry then keys = { plan.entry.key } -- I sent the request: my offer goes in first
+        elseif plan and plan.want then -- value target: I put in about the target value first
+            local chosen = Logic.planOffer(offerables(), plan.V, S.maxItems)
+            if #chosen > 0 then keys = {}; for _, c in ipairs(chosen) do keys[#keys + 1] = c.ref.key end else note("Nothing of mine fits under the target " .. disp(plan.V), "warn") end
+        elseif t.role == "received" and them.count == 0 then note("They sent the request: waiting for them to put their items in first")
+        elseif them.priced and calm >= S.actDelay then
+            local cands = offerables()
+            local chosen = Logic.planOffer(cands, them.total * (1 + S.tolPct / 100), S.maxItems)
+            if #chosen > 0 then keys = {}; for _, c in ipairs(chosen) do keys[#keys + 1] = c.ref.key end else note("No offerable item fits under " .. disp(them.total), "warn") end
+        elseif not them.priced then note(them.count == 0 and (t.role == "sent" and "I sent this request but found no invite plan for it, so I am waiting for their items" or "Waiting for their items") or ("Price needed: " .. tostring(them.unpriced[1])), "warn") end
+        if keys then
+            t.offering = true
+            if S.dryRun then t.logged.offer = true; log("[dry run] would offer: " .. table.concat(keys, ", "), "warn"); t.offered = true; t.offeredAt = now; t.offering = false
+            else
+                task.spawn(function()
+                    local ok, res = pcall(runOffer, t, epoch, keys)
+                    t.offering = false
+                    if ok and res then
+                        t.offered = true; t.offeredAt = os.clock()
+                        if S.openMsg ~= "" and plan then
+                            local v = plan.V
+                            local shown = Cfg.unit == "D" and v / Cfg.dragonRate or v
+                            local txt = S.openMsg:gsub("{v}", ("%g"):format(math.floor(shown * 100 + 0.5) / 100)):gsub("{u}", Cfg.unit == "D" and "drags" or "garama")
+                            task.wait(1); if still(t, epoch) then typedChat(txt) end
+                        end
+                    else
+                        t.failed = true
+                        if not ok then log("offer error: " .. tostring(res), "error") end
+                        if alive() and trade == t then t.giveUp = "could not place my items" end
+                    end
+                end)
+            end
+        end
+    end
+    if t.offering then note("Offering my items first"); return end
+    if mine.count == 0 then if S.dryRun then note("Dry run: no items placed, so nothing further happens", "warn") else note("Waiting for my offer to appear in the trade data") end return end
+    if not mine.priced then note("My offer has an unpriced item: " .. tostring(mine.unpriced[1]), "warn"); return end
+    if not them.priced then note(them.count == 0 and "My offer is in, waiting for their items" or ("Price needed: " .. tostring(them.unpriced[1])), "warn"); return end
+
+    -- 2. compare
+    local enough = them.total >= mine.total * (1 - S.tolPct / 100) - 1e-9
+    if not enough then askForMore(t, uname, now, calm, disp(them.total), disp(mine.total)); return end
+
+    -- 3. Ready, then (separately) Accept. Never Deal.
+    local rb, readyFrame, rev = child(r, "Other", "ReadyButton"), child(r, "Your", "Ready"), data.rev
+    if not rb or not readyFrame or not rev then note("ReadyButton / Your.Ready / lastChange missing: use COPY TRADE DUMP", "error"); return end
+    local hold = (now < t.suspectUntil) and math.max(S.readyHold, S.baitHold) or S.readyHold
+    local age = workspace:GetServerTimeNow() - rev
+    if not readyFrame.Visible then
+        t.rdyRev = nil
+        if S.autoReady and rb.Visible and calm >= hold and age >= hold and now - t.readyAt > 3 then
+            t.readyAt = now
+            if act(t, "press Ready", function() return fireActivated(rb) end) then t.scriptReady = true; log("Pressed Ready", "success") end
+        else note(("Ready in %ds if nothing changes"):format(math.max(0, math.ceil(hold - math.min(calm, age))))) end
+        return
+    end
+    if t.rdyRev ~= rev then t.rdyRev = rev; t.rdyAt = now end -- any change after Ready restarts the Accept wait
+    local txt = rb:FindFirstChild("Txt"); local label = txt and txt:IsA("TextLabel") and txt.Text:lower() or ""
+    local isAccept = (label:find("accept", 1, true) or label:find("confirm", 1, true)) and not label:find("ready", 1, true)
+    if not isAccept then note("Ready is on, waiting for the Accept button"); return end
+    if S.autoConfirm and rb.Visible and not t.confirming and now - t.rdyAt >= S.acceptDelay and calm >= hold then
+        t.confirming = true
+        local sig = them.sig
+        task.spawn(function()
+            task.wait(0.4 + math.random() * 0.6)
+            if still(t, epoch) and rb.Parent and rb.Visible then
+                local d = readTrade()
+                local again = d and evalOffer(d.them, false)
+                local mineAgain = d and evalOffer(d.me, true)
+                if d and again.sig == sig and d.rev == rev and again.priced and mineAgain.total <= again.total * (1 + S.tolPct / 100) + 1e-9 and again.total >= mineAgain.total * (1 - S.tolPct / 100) - 1e-9 then
+                    if act(t, "press Accept", function() return fireActivated(rb) end) then log("Pressed Accept", "success") end
+                else log("Offer moved right before Accept: not pressed", "warn") end
+            end
+            t.confirming = false
+        end)
+    else note(("Accept in %ds if nothing changes"):format(math.max(0, math.ceil(S.acceptDelay - (now - t.rdyAt))))) end
+end
+
+function App.dumpTrade(b)
+    local r = getTradeRoot()
+    if not r then b.Text = "OPEN A TRADE FIRST"; task.delay(1.5, function() if b.Parent then b.Text = "COPY TRADE DUMP (open a trade first)" end end); return end
+    local out = { "== GuiTree (includes Chat) ==" }
+    local function walk(o, d)
+        if #out > 1800 or d > 9 then return end
+        local line = string.rep("  ", d) .. o.Name .. " [" .. o.ClassName .. "]"
+        if o:IsA("GuiObject") then line = line .. " visible=" .. tostring(o.Visible) end
+        if o:IsA("TextLabel") or o:IsA("TextButton") then line = line .. " text=" .. string.format("%q", o.Text) end
+        out[#out + 1] = line
+        for _, c in ipairs(o:GetChildren()) do walk(c, d + 1) end
+    end
+    walk(r, 0)
+    local data = readTrade()
+    out[#out + 1] = "== Parsed offers =="
+    if data then
+        for _, side in ipairs({ "me", "them" }) do
+            out[#out + 1] = side .. " @" .. tostring(data[side].username) .. " ready=" .. tostring(data[side].ready)
+            for i, x in ipairs(data[side].brainrots) do out[#out + 1] = ("%d. %s | key=%s | gen=%s | mut=%s | traits=%s"):format(i, tostring(x.display or x.index), x.key, tostring(x.gen), tostring(x.mutation), table.concat(x.traits, ",")) end
+        end
+    else out[#out + 1] = "unavailable" end
+    out[#out + 1] = "== SignPresets =="
+    for _, p in ipairs(presetList()) do out[#out + 1] = p end
+    local blob = table.concat(out, "\n")
+    local ok = CLIP ~= nil and pcall(CLIP, blob)
+    if type(writefile) == "function" then pcall(writefile, FOLDER .. "/trade_dump.txt", blob) end
+    b.Text = ok and "COPIED" or "SAVED TO FILE"; task.delay(1.5, function() if b.Parent then b.Text = "COPY TRADE DUMP (open a trade first)" end end)
+end
+
+--------------------------------------------------------------------- INVITES, ACCEPTING, HOPPING
+local function findSendTradePrompt(owner)
+    local plots = workspace:FindFirstChild("Plots"); if not plots or not Sync then return nil end
+    for _, c in ipairs(plots:GetChildren()) do
+        local ok, t = pcall(function() return Sync:GetTableFromChannel(c.Name) end)
+        if ok and type(t) == "table" and t.Owner and ownerName(t) == owner then
+            for _, d in ipairs(c:GetDescendants()) do if d:IsA("ProximityPrompt") and d.ActionText == "SEND TRADE" then return d end end
+        end
+    end
+    return nil
+end
+local function sendRequest(owner, cb) -- [OLD]
+    if type(fireproximityprompt) ~= "function" then cb(false, "no fireproximityprompt"); return end
+    local prompt = findSendTradePrompt(owner)
+    if not prompt then cb(false, "no prompt"); return end
+    if not prompt.Enabled then cb(false, "unavailable"); return end
+    local pg = LP:FindFirstChild("PlayerGui")
+    local ng = pg and pg:FindFirstChild("Notification"); local holder = ng and ng:FindFirstChild("Notification")
+    local done, conn = false, nil
+    local function finish(ok, detail) if done then return end; done = true; if conn then conn:Disconnect() end; cb(ok, detail) end
+    if holder then
+        conn = holder.ChildAdded:Connect(function(c)
+            task.wait(0.05)
+            if c:IsA("TextLabel") then
+                local msg = Logic.clean(c.Text); local l = msg:lower()
+                if msg == "" or msg == "NOTIFICATION TEMPLATE" then return end
+                if l:find("request sent", 1, true) or l:find("sent to", 1, true) then finish(true, msg) elseif l:find("trade", 1, true) then finish(false, msg) end
+            end
+        end)
+    end
+    if not pcall(fireproximityprompt, prompt) then finish(false, "prompt failed"); return end
+    task.delay(2, function() finish(nil, "no confirmation seen") end)
+end
+local function wantTargets() -- enabled value targets, converted to Garama units
+    local out = {}
+    for i, w in ipairs(Cfg.wants) do
+        local v = w.on ~= false and Logic.price(w.value) or nil
+        if v then out[#out + 1] = { index = i, text = ("%g %s"):format(v, w.unit == "D" and "Drag" or "Garama"), target = v * ((w.unit == "D") and Cfg.dragonRate or 1) } end
+    end
+    return out
+end
+local function collectOwners()
+    local plots = workspace:FindFirstChild("Plots"); if not plots or not Sync then return nil end
+    local out, targets = {}, wantTargets()
+    for _, c in ipairs(plots:GetChildren()) do
+        local ok, t = pcall(function() return Sync:GetTableFromChannel(c.Name) end)
+        if ok and type(t) == "table" and type(t.AnimalList) == "table" and t.Owner and not isMine(t) then
+            local snap = snapshot(t)
+            local o = { name = ownerName(t), value = 0, prefs = 0 }
+            local pool = {}
+            for _, e in ipairs(snap.entries) do
+                if not badReason(e) then
+                    local v = valueOfCtx(e, false)
+                    if v then o.value = o.value + v; pool[#pool + 1] = { value = v, label = e.display or e.index } end
+                end
+                for _, p in ipairs(Cfg.prefs) do if p:lower() == e.index:lower() then o.prefs = o.prefs + 1 end end
+            end
+            for _, tg in ipairs(targets) do
+                local picked, total = Logic.findCombo(pool, tg.target, S.wantTol / 100, S.wantMax)
+                if picked then
+                    local names = {}
+                    for _, it in ipairs(picked) do names[#names + 1] = it.label end
+                    o.match = { want = tg, total = total, names = names }
+                    break
+                end
+            end
+            out[#out + 1] = o
+        end
+    end
+    return out
+end
+
+local Hops = { hopped = {} }
+do local h = readJson(FOLDER .. "/hops.json"); if h and type(h.hopped) == "table" then Hops.hopped = h.hopped end end
+-- Gate hop. The game refuses scripted teleports, so this walks to the plaza's own server portal, presses its key like a player,
+-- reads the game's own server browser and clicks its JOIN button. Nothing in here calls TeleportService.
+local Gate = {
+    promptTag = "TradePlazaServerBrowserPrompt",                                    -- [DUMP] CollectionService tag, TradePlazaServerBrowserController
+    promptPath = { "Map", "TradeServerPortal", "Portal", "Prompt", "ProximityPrompt" }, -- [DUMP] superdump_01.txt, relative to Workspace
+    listPath = { "TradePlazaServerBrowser", "TradePlazaServerBrowser", "Main", "Content", "Holder", "List" },                  -- [DUMP] relative to PlayerGui
+    searchPath = { "TradePlazaServerBrowser", "TradePlazaServerBrowser", "Main", "Header", "SearchFrame", "SearchBox" },       -- [DUMP] text is "..." while searching
+    closePath = { "TradePlazaServerBrowser", "TradePlazaServerBrowser", "Main", "Header", "Close" },                           -- [DUMP]
+    joinLetters = "join",     -- [DUMP] Join.Txt.Text is "JOIN", "CURRENT" for this server, "..." while joining
+    walkTimeout = 45,         -- [ASSUME] seconds before giving up on reaching the gate
+    PS = game:GetService("PathfindingService"),
+    CS = game:GetService("CollectionService"),
+    GS = game:GetService("GuiService"),
+    vim = (function() local ok, v = pcall(game.GetService, game, "VirtualInputManager"); return ok and v or nil end)(),
+}
+local function saveHops() if type(writefile) == "function" then pcall(writefile, FOLDER .. "/hops.json", HS:JSONEncode(Hops)) end end
+local function waitFor(fn, secs)
+    local t0 = os.clock()
+    while alive() and os.clock() - t0 < secs do
+        if fn() then return true end
+        task.wait(0.2)
+    end
+    return alive() and fn() or false
+end
+function Gate.dig(root, path)
+    local node = root
+    for _, name in ipairs(path) do
+        node = node and node:FindFirstChild(name)
+        if not node then return nil end
+    end
+    return node
+end
+function Gate.part(prompt)
+    local par = prompt.Parent
+    return par and (par:IsA("BasePart") and par or par:FindFirstChildWhichIsA("BasePart", true)) or nil
+end
+function Gate.prompt() -- tagged prompt nearest to me first, then the dumped path
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    local best, bestD
+    local ok, tagged = pcall(Gate.CS.GetTagged, Gate.CS, Gate.promptTag)
+    if ok then
+        for _, p in ipairs(tagged) do
+            if p:IsA("ProximityPrompt") and p:IsDescendantOf(workspace) then
+                local part = Gate.part(p)
+                local d = (hrp and part) and (hrp.Position - part.Position).Magnitude or math.huge
+                if not best or d < bestD then best, bestD = p, d end
+            end
+        end
+    end
+    if best then return best end
+    local p = Gate.dig(workspace, Gate.promptPath)
+    return (p and p:IsA("ProximityPrompt")) and p or nil
+end
+function Gate.isOpen()
+    local pg = LP:FindFirstChild("PlayerGui"); local list = pg and Gate.dig(pg, Gate.listPath)
+    if not list then return false end
+    local g = pg:FindFirstChild(Gate.listPath[1])
+    if not g or (g:IsA("ScreenGui") and not g.Enabled) then return false end
+    local node = list
+    while node and node:IsA("GuiObject") do if not node.Visible then return false end; node = node.Parent end
+    return true
+end
+function Gate.searching()
+    local pg = LP:FindFirstChild("PlayerGui"); local box = pg and Gate.dig(pg, Gate.searchPath)
+    return box ~= nil and box:IsA("TextBox") and box.Text == "..."
+end
+function Gate.servers() -- [DUMP] entry name = jobId, Bottom.Players = "x/y", Bottom.Join.Txt = JOIN / CURRENT
+    local pg = LP:FindFirstChild("PlayerGui"); local list = pg and Gate.dig(pg, Gate.listPath)
+    local out = {}
+    if not list then return out, nil end
+    for _, c in ipairs(list:GetChildren()) do
+        if c:IsA("GuiObject") and c.Visible and #c.Name >= 30 and c.Name ~= tostring(game.JobId) and not (Hops.hopped[c.Name] and os.time() - Hops.hopped[c.Name] < 600) then
+            local bottom = c:FindFirstChild("Bottom")
+            local pl, join = bottom and bottom:FindFirstChild("Players"), bottom and bottom:FindFirstChild("Join")
+            local txt = pl and pl:IsA("TextLabel") and pl.Text or nil
+            local jt = join and join:FindFirstChild("Txt")
+            if join and join:IsA("GuiButton") and not (jt and jt:IsA("TextLabel") and letters(jt.Text) == "current") then
+                out[#out + 1] = { jobId = c.Name, gui = c, join = join, list = list, players = txt and tonumber(txt:match("(%d+)")) or 0, maxPlayers = txt and tonumber(txt:match("/(%d+)")) or 28 }
+            end
+        end
+    end
+    return out, list
+end
+function Gate.close()
+    local pg = LP:FindFirstChild("PlayerGui"); local b = pg and Gate.dig(pg, Gate.closePath)
+    if b and b:IsA("GuiButton") then fireActivated(b) end
+end
+-- Walks at the game's own speed (WalkSpeed is never touched), follows a navmesh path and re-plans when stuck.
+function Gate.walk(prompt, abort)
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local part = Gate.part(prompt)
+    if not (hum and part) or hum.Health <= 0 then return false, "no living character or gate part" end
+    local reach = math.max(3, prompt.MaxActivationDistance - 3)
+    local function dist() local r = char:FindFirstChild("HumanoidRootPart"); return r and (r.Position - part.Position).Magnitude or math.huge end
+    if dist() <= reach then return true end
+    log(("Hop: walking to the server gate at normal speed (%d studs away)"):format(dist()))
+    local t0 = os.clock()
+    local function halt() return abort() or not hum.Parent or hum.Health <= 0 or os.clock() - t0 > Gate.walkTimeout end
+    local why = "walk timed out"
+    local attempts = 0
+    while not halt() and dist() > reach do
+        attempts = attempts + 1
+        if attempts > 8 then why = "could not find a way to the gate"; break end
+        local hrp = char:FindFirstChild("HumanoidRootPart"); if not hrp then why = "character lost"; break end
+        local path = Gate.PS:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+        local okp = pcall(function() path:ComputeAsync(hrp.Position, part.Position) end)
+        local points = (okp and path.Status == Enum.PathStatus.Success) and path:GetWaypoints() or { { Position = part.Position, Action = Enum.PathWaypointAction.Walk } }
+        for i = (#points > 1 and 2 or 1), #points do
+            local w = points[i]
+            if w.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            hum:MoveTo(w.Position)
+            local t1 = os.clock()
+            while not halt() and dist() > reach and os.clock() - t1 < 3 do
+                local r = char:FindFirstChild("HumanoidRootPart")
+                if r and (Vector3.new(r.Position.X, 0, r.Position.Z) - Vector3.new(w.Position.X, 0, w.Position.Z)).Magnitude < 3 then break end
+                task.wait(0.1)
+            end
+            if halt() or dist() <= reach then break end
+        end
+    end
+    local arrived = dist() <= reach
+    if hum.Parent then
+        pcall(function() hum:MoveTo(char.HumanoidRootPart.Position) end)
+    end
+    if arrived then task.wait(0.3); return true end
+    if abort() then why = "stopped" end
+    return false, why
+end
+-- Presses the prompt's own key (E) through the input layer, held for the prompt's HoldDuration.
+function Gate.pressKey(prompt)
+    local vim = Gate.vim
+    if not vim or UIS:GetFocusedTextBox() then return false end
+    local key = prompt.KeyboardKeyCode
+    if key == Enum.KeyCode.Unknown then key = Enum.KeyCode.E end
+    if not pcall(vim.SendKeyEvent, vim, true, key, false, game) then return false end
+    task.wait(math.max(prompt.HoldDuration, 0) + 0.15)
+    pcall(vim.SendKeyEvent, vim, false, key, false, game)
+    return true
+end
+function Gate.openBrowser(prompt, abort)
+    for attempt = 1, 3 do
+        if abort() then return false end
+        if Gate.isOpen() then return true end
+        local pressed = attempt < 3 and Gate.pressKey(prompt)
+        local hrp, part = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart"), Gate.part(prompt)
+        local inRange = hrp ~= nil and part ~= nil and (hrp.Position - part.Position).Magnitude <= prompt.MaxActivationDistance
+        if not pressed and inRange and type(fireproximityprompt) == "function" then
+            log("Hop: key press unavailable or ignored, using fireproximityprompt", "warn")
+            pcall(fireproximityprompt, prompt)
+        end
+        if waitFor(Gate.isOpen, 3) then return true end
+        Gate.walk(prompt, abort) -- maybe out of range: step closer and try again
+    end
+    return Gate.isOpen()
+end
+-- Real mouse click on a server's JOIN button. [ASSUME] AbsolutePosition needs the top-bar inset unless the ScreenGui ignores it.
+function Gate.realClick(entry)
+    local vim = Gate.vim
+    local btn = entry.join
+    if not (vim and btn and btn.Parent) then return false end
+    local list = entry.list
+    if list and list:IsA("ScrollingFrame") then
+        pcall(function() list.CanvasPosition = Vector2.new(0, math.max(0, list.CanvasPosition.Y + entry.gui.AbsolutePosition.Y - list.AbsolutePosition.Y - 8)) end)
+        task.wait(0.2)
+    end
+    local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+    local inset = (sg and sg.IgnoreGuiInset) and Vector2.zero or Gate.GS:GetGuiInset()
+    local c = btn.AbsolutePosition + btn.AbsoluteSize / 2 + inset
+    return pcall(function()
+        vim:SendMouseMoveEvent(c.X, c.Y, game)
+        task.wait(0.1)
+        vim:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 0)
+        task.wait(0.06)
+        vim:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 0)
+    end)
+end
+local function hop() -- returns true only if a join click was sent; a working join ends this script with the teleport
+    if not alive() then return false end
+    local epoch = Bot.epoch
+    local function abort() return not alive() or not Bot.master or Bot.epoch ~= epoch end
+    local prompt = Gate.prompt()
+    if not prompt then log("Hop: gate prompt not found (expected tag " .. Gate.promptTag .. " or Workspace.Map.TradeServerPortal.Portal.Prompt.ProximityPrompt)", "error"); return false end
+    if not Gate.isOpen() then
+        if not prompt.Enabled then log("Hop: the gate prompt is disabled by the game right now", "warn"); return false end
+        local arrived, why = Gate.walk(prompt, abort)
+        if not arrived then log("Hop: did not reach the gate (" .. tostring(why) .. ")", "warn"); return false end
+        if not Gate.openBrowser(prompt, abort) then log("Hop: the server list did not open after pressing the gate key", "error"); return false end
+    end
+    waitFor(function() return not Gate.searching() and #Gate.servers() > 0 end, 14)
+    local pool = {}
+    for _, s in ipairs((Gate.servers())) do if s.players < s.maxPlayers then pool[#pool + 1] = s end end
+    if #pool == 0 then log("Hop: no joinable server in the list", "warn"); Gate.close(); return false end
+    table.sort(pool, function(a, b) if S.hopBusy then return a.players > b.players end return a.players < b.players end)
+    local pick = pool[1]
+    Hops.hopped[tostring(game.JobId)] = os.time(); Hops.hopped[pick.jobId] = os.time(); saveHops()
+    Bot.stats.hops = Bot.stats.hops + 1
+    log(("Hop: joining %s (%d/%d players)"):format(pick.jobId:sub(1, 8), pick.players, pick.maxPlayers))
+    if abort() then return false end
+    fireActivated(pick.join)
+    task.wait(9)
+    if not alive() then return true end
+    log("Hop: still here after the JOIN signal, trying a real mouse click", "warn")
+    if abort() then return false end
+    Gate.realClick(pick)
+    task.wait(9)
+    if not alive() then return true end
+    log("Hop: JOIN did not teleport. Check the game's notification text and send it to me", "error")
+    Gate.close()
+    return false
+end
+local function findInvite() -- [OLD]
+    local pg = LP:FindFirstChild("PlayerGui"); if not pg then return nil end
+    for _, g in ipairs(pg:GetChildren()) do
+        if (g:IsA("ScreenGui") and g.Enabled) or g:IsA("Folder") then
+            for _, d in ipairs(g:GetDescendants()) do
+                if d:IsA("TextLabel") and d.Text == "Trade Request" then
+                    local p, node, visible = d.Parent, d.Parent, true
+                    while node and node:IsA("GuiObject") do if not node.Visible then visible = false end; node = node.Parent end
+                    if p and visible then
+                        for _, c in ipairs(p:GetChildren()) do
+                            local nm = c.Name:lower()
+                            if c:IsA("GuiButton") and c.Visible and (nm == "yes" or nm:find("accept", 1, true)) then return c end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function setMaster(v)
+    if Bot.master == v then return end
+    Bot.master = v; Bot.epoch = Bot.epoch + 1
+    Bot.state = v and "SCANNING" or "OFF"; Bot.stateSub = v and "Starting" or "Master is off"
+    if not v then Bot.pending = nil end
+    log(v and ("Master ON" .. (S.dryRun and " (dry run: nothing is clicked)" or "")) or "Master OFF: pending actions cancelled", v and "success" or "warn")
+    if v then App.refreshInventory() end
+end
+App.setMaster = setMaster
+App.masterBtn.MouseButton1Click:Connect(function() setMaster(not Bot.master) end)
+
+task.spawn(function() -- trade engine
+    while alive() do
+        local ok, e = pcall(tradeStep)
+        if not ok then note("tick error: " .. tostring(e), "error") end
+        task.wait(0.5)
+    end
+end)
+task.spawn(function() -- invite accepting
+    local pending = false
+    while alive() do
+        if Bot.master and S.autoAcceptInvites and not pending and not getTradeRoot() and inPlaza() then
+            local ok, b = pcall(findInvite)
+            if ok and b then
+                pending = true; local epoch = Bot.epoch
+                log("Trade request found, accepting shortly")
+                task.spawn(function()
+                    task.wait(3 + math.random() * 3)
+                    if alive() and Bot.master and Bot.epoch == epoch and findInvite() == b then
+                        if S.dryRun then log("[dry run] would accept the request", "warn") elseif fireActivated(b) then Bot.acceptedAt = os.clock(); log("Pressed Accept on request", "success"); task.wait(5) end
+                    end
+                    pending = false
+                end)
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+task.spawn(function() -- find owners, invite, drop silent invites, hop
+    local lastCandidate, waitUntil, nextScan = os.clock(), 0, 0
+    task.wait(4)
+    while alive() do
+        local ok, err = pcall(function()
+            local inTrade = getTradeRoot() ~= nil
+            if not Bot.master or inTrade or not inPlaza() then
+                lastCandidate = os.clock()
+                if inTrade or not Bot.master then Bot.pending = nil end -- accepted (trade opened) or stopped
+                return
+            end
+            local pend = Bot.pending
+            if pend and os.clock() - pend.at >= S.inviteWait then
+                Bot.pending = nil; waitUntil = 0
+                log(("@%s did not accept within %ds: moving on, can invite again in %ds"):format(pend.name, S.inviteWait, S.inviteCooldown), "warn")
+            end
+            if os.clock() < waitUntil or os.clock() < nextScan then return end
+            nextScan = os.clock() + 4
+            if not App.refreshInventory() then Bot.state = "SCANNING"; note("Your base is not readable yet", "warn"); return end
+            local mine = offerables()
+            local owners = collectOwners()
+            if not owners then Bot.state = "SCANNING"; note("Plots or Synchronizer not ready", "warn"); return end
+            do -- owners who refused my request are left out entirely, so the idle timer runs and the hop can fire
+                local usable, nowT = {}, os.time()
+                for _, o in ipairs(owners) do
+                    local untilT = Bot.refused[o.name:lower()]
+                    if not (untilT and nowT < untilT) then usable[#usable + 1] = o end
+                end
+                owners = usable
+            end
+            Bot.stats.owners = #owners
+            local targets, matches = wantTargets(), {}
+            for _, o in ipairs(owners) do
+                if o.match then matches[#matches + 1] = ("@%s: %s = %.2f G (target %s)"):format(o.name, table.concat(o.match.names, " + "), o.match.total, o.match.want.text) end
+            end
+            Bot.matches = matches
+            if #targets == 0 then Bot.matchText = "No value targets set (Prefs > VALUE TARGETS)"
+            elseif #matches == 0 then Bot.matchText = ("No owner here matches %d target(s)"):format(#targets)
+            else Bot.matchText = matches[1] .. (#matches > 1 and ("   +" .. (#matches - 1) .. " more") or "") end
+            local cands, now = {}, os.time()
+            for _, o in ipairs(owners) do
+                local cooling = Bot.sentAt[o.name] and now - Bot.sentAt[o.name] < S.inviteCooldown
+                if not cooling and (not S.onlyPrefs or o.prefs > 0 or o.match) and (not S.onlyWants or o.match) then
+                    if o.match then cands[#cands + 1] = { owner = o, match = o.match }
+                    else
+                        for _, m in ipairs(mine) do
+                            if m.value <= o.value then cands[#cands + 1] = { owner = o, offer = m }; break end
+                        end
+                    end
+                end
+            end
+            table.sort(cands, function(a, b)
+                local am, bm = a.match and 1 or 0, b.match and 1 or 0
+                if am ~= bm then return am > bm end
+                if a.owner.prefs ~= b.owner.prefs then return a.owner.prefs > b.owner.prefs end
+                return a.owner.value > b.owner.value
+            end)
+            if #mine == 0 then Bot.state = "IDLE"; note("Nothing offerable: check the Give tab and your prices", "warn") end
+            if #cands > 0 and S.autoInvite and #mine > 0 then
+                lastCandidate = os.clock(); Bot.state = "INVITING"
+                local c = cands[1]
+                local name = c.owner.name
+                Bot.sentAt[name] = now
+                local msg
+                if c.match then
+                    Bot.plan[name:lower()] = { want = true, V = c.match.want.target, at = now }
+                    msg = ("Inviting @%s for target %s (they hold %s)"):format(name, c.match.want.text, table.concat(c.match.names, " + "))
+                else
+                    Bot.plan[name:lower()] = { entry = c.offer.ref, V = c.offer.value, at = now }
+                    msg = ("Inviting @%s for %s (offering %s)"):format(name, disp(c.offer.value), c.offer.ref.display or c.offer.ref.index)
+                end
+                local pl = Players:FindFirstChild(name)
+                if not pl then for _, p in ipairs(Players:GetPlayers()) do if p.DisplayName:lower() == name:lower() then pl = p; break end end end
+                if pl then Bot.plan["#" .. pl.UserId] = Bot.plan[name:lower()] end
+                Bot.stateSub = msg
+                if S.dryRun then log("[dry run] " .. msg, "warn"); waitUntil = os.clock() + 6
+                else
+                    log(msg)
+                    Bot.invited[name:lower()] = os.clock()
+                    if pl then Bot.invitedId[pl.UserId] = os.clock() end
+                    sendRequest(name, function(sent, detail)
+                        if sent == false then
+                            Bot.invited[name:lower()] = nil
+                            if pl then Bot.invitedId[pl.UserId] = nil; Bot.plan["#" .. pl.UserId] = nil end
+                            log("Request to " .. name .. " failed: " .. tostring(detail), "warn")
+                            Bot.plan[name:lower()] = nil
+                            local why = Logic.refusal(detail)
+                            if why then
+                                Bot.refused[name:lower()] = os.time() + 900
+                                Bot.sentAt[name] = os.time()
+                                log(("Ignoring @%s for 15 minutes: %s"):format(name, why), "warn")
+                            else
+                                Bot.sentAt[name] = os.time() - S.inviteCooldown + 20 -- retry in about 20s, not after the full cooldown
+                            end
+                            Bot.pending = nil; waitUntil = 0
+                        else Bot.stats.sent = Bot.stats.sent + 1 end
+                    end)
+                    Bot.pending = { name = name, at = os.clock() }
+                    waitUntil = os.clock() + S.inviteWait
+                end
+            else
+                Bot.state = "SCANNING"
+                if not Bot.stateSub:find("Nothing offerable") then Bot.stateSub = ("%d owners, no invite candidate"):format(#owners) end
+                if S.autoHop and #mine > 0 and os.clock() - lastCandidate >= S.hopAfter and not S.dryRun then
+                    Bot.state = "HOPPING"; log("Nobody worth inviting here: hopping through the gate", "warn"); saveNow(); lastCandidate = os.clock(); hop(); waitUntil = os.clock() + 15
+                end
+            end
+        end)
+        if not ok then log("invite loop error: " .. tostring(err), "error") end
+        task.wait(1)
+    end
+end)
+task.spawn(function() -- autosave + UI refresh
+    while alive() do
+        if dirty then saveNow() end
+        pcall(App.renderHome)
+        App.stateTitle.Text = Bot.state; App.stateSub.Text = Bot.stateSub; App.matchText.Text = Bot.matchText or "Waiting for the first scan"
+        App.stateTitle.TextColor3 = Bot.master and T.OK or T.WARN
+        App.masterBtn.Text = Bot.master and "STOP" or "START"; App.masterBtn.BackgroundColor3 = Bot.master and T.BAD or T.ACC
+        pill.Text = Bot.master and (S.dryRun and "ON - DRY" or "ON - LIVE") or "OFF"
+        task.wait(1)
+    end
+end)
+
+--------------------------------------------------------------------- LIFECYCLE
+App.onTab = function(name)
+    if name == "home" then App.renderHome() end
+    if name == "values" then App.renderValues() end
+    if name == "give" then App.refreshInventory(); App.renderGive() end
+    if name == "black" then App.renderBlack() end
+    if name == "prefs" then App.renderPrefs() end
+end
+App.destroy = function()
+    if destroyed then return end
+    destroyed = true; Bot.master = false; Bot.epoch = Bot.epoch + 1
+    saveNow()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() sg:Destroy() end)
+    if ENV.GuestAutoTrader and ENV.GuestAutoTrader.Destroy == App.destroy then ENV.GuestAutoTrader = nil end
+end
+ENV.GuestAutoTrader = { Destroy = App.destroy, Version = "0.3.5" }
+bind(UIS.InputBegan, function(i, processed)
+    if processed or UIS:GetFocusedTextBox() then return end
+    if i.KeyCode == Enum.KeyCode.RightControl then setMinimized(root.Visible) elseif i.KeyCode == Enum.KeyCode.End then setMaster(false) end
+end)
+switchTab("home")
+if saveBlocked then log("Config unreadable: saving disabled to protect it", "error") end
+if #Catalog.brainrots == 0 then log("Datas.Animals not readable: Values list is empty", "error") end
+if not Sync then log("Synchronizer not loaded: base scan, invites and Give list are off", "warn") end
+if not ReplicatorClient then log("ReplicatorClient not loaded: trade data is off", "warn") end
+if type(firesignal) ~= "function" then log("firesignal missing: no clicks possible", "warn") end
+log(("Guest Auto Trader 0.3.5 loaded. Dry run is %s. Brainrots in catalog: %d (read once)."):format(S.dryRun and "ON" or "OFF", #Catalog.brainrots), "success")
+if S.autoStart then task.delay(2, function() if alive() and inPlaza() then setMaster(true) elseif alive() then log("Not in the Trade Plaza: Master stays off", "warn") end end) end
